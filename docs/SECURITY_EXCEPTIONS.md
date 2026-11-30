@@ -16,7 +16,7 @@ Any approved entry must include the canonical advisory/source; package and every
 
 The raw [baseline](../yarn-known-issues) identifies the advisory and MSAL parent but supplies no approval, accountable owner, ticket, mitigation or review/expiry date. It remains unchanged because the finding remains unresolved; it is not a current authorized exception.
 
-The inspected MSAL consumer uses uuid v4 without an output buffer, while the advisory concerns v3/v5/v6 with buffers. This limits observed reachability, not advisory presence or future consumer exposure. This library also imports MSAL directly in its SSO implementation through that transitive installation. The latest supported MSAL 3.x parent retains uuid 8.x. A newer Identity/MSAL route requires runtime and integration work; a cross-major uuid override is not approved.
+The inspected MSAL consumer uses uuid v4 without an output buffer. The advisory concerns v3, v5 and v6 with buffers. This library also imports MSAL directly in its SSO implementation through that transitive installation. MSAL 3.x still requires uuid 8.x. Azure Identity 4.14.1 uses MSAL 7.1 or later and requires Node 22 or newer. Intermediate Identity releases that depend on MSAL 5.x or 6.x would introduce [GHSA-xcx6-jx8p-x3h5](https://github.com/advisories/GHSA-xcx6-jx8p-x3h5). Moving to MSAL 7 requires a runtime and SSO compatibility review.
 
 Next action: repository maintainers must arrange the properties-volume/Identity/MSAL dependency and runtime decision, track it, and verify SSO and consuming applications. Responsible owner, tracking, approval and expiry are **not assigned or evidenced** here.
 

@@ -4,10 +4,10 @@ Use this process for supported dependency remediation and review evidence. Follo
 
 ## Sources of truth and publication boundary
 
-- [package.json](../package.json) declares Yarn 4.18.1, Node >=18, scripts, dependencies and public exports. [README.md](../README.md) describes the build and consumer workflow.
+- [package.json](../package.json) pins the Yarn release and declares the Node engine, scripts, dependencies and public exports. [README.md](../README.md) describes the build and consumer workflow.
 - [yarn.lock](../yarn.lock) defines this checkout's resolved graph; [.yarnrc.yml](../.yarnrc.yml) uses the node-modules linker. Discover workspaces, effective registry, audit filters and release-age controls each run without printing authentication configuration.
 - [yarn-known-issues](../yarn-known-issues) is a raw production audit baseline, not evidence of an approved exception.
-- [CI](../.github/workflows/npm_build.yml) and [Renovate](../.github/renovate.json) describe automation. Check actual runtime settings rather than job names: the Node 18 compatibility job currently selects Node 26. The packageManager pin takes precedence over the workflow's prepared Yarn fallback. Minimum-runtime verification is a separate gap.
+- [CI](../.github/workflows/npm_build.yml) and [Renovate](../.github/renovate.json) describe automation. The job named Node 18 Compatibility currently selects Node 26. Corepack uses the Yarn release pinned in `package.json`. To verify the minimum runtime, run the public export smoke test on that Node version and compare installed dependency engines with the package's declared range.
 
 This is a shared ESM Node/Express library, built with TypeScript. The root manifest governs publication of `dist`, README and LICENSE. It has one workspace and no repository Docker or SSR application build. A library lockfile refresh does not transfer to consumer lockfiles; inspect the actual tarball and verify consuming applications separately.
 
@@ -23,7 +23,7 @@ corepack yarn npm audit --recursive --json
 
 If workspaces are added, select all with `--all` in both audits. Retain the exact invocation, tool versions, timestamp, revision/dirty state, stdout, stderr and exit status. Record effective `npmAuditExcludePackages`, `npmAuditIgnoreAdvisories` and `npmMinimalAgeGate`. Never interpret malformed, missing, incomplete, unexpected or uncorroborated empty output as clean. Corroborate empty JSON using the same scope without `--json` and require explicit successful completion.
 
-Yarn 4.18.1 emits tree records with `value` and `children` fields. Separate security advisory URLs from deprecation IDs, even when both have moderate severity. Count distinct canonical GHSA IDs in the complete graph as the primary metric; report production separately without adding the totals. An advisory remains unresolved while any affected version/path remains. Exceptions, changed filters and deprecations are not fixes.
+The current Yarn release emits tree records with `value` and `children` fields. Separate security advisory URLs from deprecation IDs, even when both have moderate severity. Count distinct canonical GHSA IDs in the complete graph as the primary metric and report production separately. An advisory remains unresolved while any affected version or path remains.
 
 The existing `audit:check` script expects the older `auditAdvisory/data.advisory.id` schema and masks scanner status using `|| true`. It can pass both real findings and scanner failure with empty parsed sets. Treat its success as inconclusive and retain raw audits. Enforcement repair is separate work: require tests for findings, deprecations, clean completion, empty/malformed/incomplete reports and execution failure, plus an explicit decision about complete-graph coverage. Do not regenerate the baseline to obtain a pass.
 
@@ -51,7 +51,7 @@ corepack yarn check:pack-shape
 corepack yarn pack:local
 ```
 
-`test` builds first and exercises proxy/telemetry behavior. Run build, tests and packing sequentially because they share `dist`. Inspect warnings and diagnostics as well as statuses. Package-surface changes also require `npm pack --dry-run` under the repository guidance. `pack:local` runs a local npm pack through its prepack build; it does not publish.
+`test` builds first and exercises proxy, telemetry and Dynatrace helper behavior. Run build, tests and packing sequentially because they share `dist`. Inspect warnings and diagnostics as well as statuses. Package-surface changes also require `npm pack --dry-run` under the repository guidance. `pack:local` uses the prepack hook to build the library and create a local tarball.
 
 Refresh all affected paths and inspect the tarball. Exercise relevant query/form parsing, authentication, proxy/session/cookie and telemetry behavior using established local test configuration. Record unavailable live services and minimum-runtime/consumer coverage rather than implying success. A newer local runtime does not prove Node 18 compatibility. Local checks do not establish CI, image contents or deployed behavior.
 
