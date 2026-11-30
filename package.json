@@ -1,7 +1,7 @@
 {
   "name": "@hmcts/opal-frontend-common-node",
   "type": "module",
-  "version": "0.0.47",
+  "version": "0.0.48",
   "license": "MIT",
   "description": "Common nodejs library components for opal",
   "engines": {
@@ -23,6 +23,9 @@
       ],
       "constants": [
         "dist/constants/index.d.ts"
+      ],
+      "dynatrace": [
+        "dist/dynatrace/index.d.ts"
       ],
       "health": [
         "dist/health/index.d.ts"
@@ -99,7 +102,7 @@
     "check:exports": "node scripts/validate-export-targets.cjs",
     "check:pack-shape": "node scripts/validate-pack-shape.cjs",
     "check:exports:esm": "node scripts/smoke-test-exports.mjs",
-    "test": "yarn build && LOG_LEVEL=OFF node --test test/app-insights/*.test.mjs test/proxy/*.test.mjs",
+    "test": "yarn build && LOG_LEVEL=OFF node --test test/app-insights/*.test.mjs test/dynatrace/*.test.mjs test/proxy/*.test.mjs",
     "clean": "rm -rf dist",
     "lint": "eslint ./src --ext .ts && yarn prettier",
     "prettier": "prettier --check \"./src/**/*.{ts,js,json}\"",
@@ -117,7 +120,7 @@
     "axios": "^1.6.2",
     "body-parser": "^2.0.0",
     "config": "^5.0.0",
-    "connect-redis": "^10.0.0",
+    "connect-redis": "^11.0.0",
     "cookie-parser": "^1.4.6",
     "csrf-csrf": "^4.0.0",
     "express": "^5.0.0",
@@ -136,15 +139,15 @@
     "@types/luxon": "^3.4.2",
     "@types/node": "^26.0.0",
     "@types/session-file-store": "^1.2.5",
-    "@typescript-eslint/eslint-plugin": "8.72.1",
-    "@typescript-eslint/parser": "8.72.1",
+    "@typescript-eslint/eslint-plugin": "8.74.0",
+    "@typescript-eslint/parser": "8.74.0",
     "eslint": "^10.0.0",
     "eslint-plugin-prettier": "^5.2.6",
     "prettier": "^3.0.3",
     "typescript": "~6.0.0",
     "typescript-eslint": "^8.30.1"
   },
-  "packageManager": "yarn@4.18.1",
+  "packageManager": "yarn@4.19.0",
   "exports": {
     ".": {
       "import": "./dist/index.js",
@@ -157,6 +160,10 @@
     "./constants": {
       "import": "./dist/constants/index.js",
       "types": "./dist/constants/index.d.ts"
+    },
+    "./dynatrace": {
+      "import": "./dist/dynatrace/index.js",
+      "types": "./dist/dynatrace/index.d.ts"
     },
     "./health": {
       "import": "./dist/health/index.js",
