@@ -1,6 +1,10 @@
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, urlToHttpOptions } from 'node:url';
+
+type HttpModule = Pick<typeof import('node:http'), 'request' | 'get'>;
+type InstrumentedRequest = HttpModule['request'] & { __unwrap?: () => void };
 
 let load: NodeJS.Require | undefined;
+const normalizedRequests = new WeakSet<InstrumentedRequest>();
 
 export function loadTelemetryModule<T>(name: string): T {
   if (!load) {
@@ -22,10 +26,48 @@ export function loadTelemetryModule<T>(name: string): T {
   return load(name) as T;
 }
 
+function normalizeUrlRequests(http: HttpModule, name: keyof HttpModule): void {
+  const request: InstrumentedRequest = http[name];
+  const unwrap = request.__unwrap;
+  if (!unwrap || normalizedRequests.has(request)) return;
+
+  const normalized = new Proxy(request, {
+    apply(target, receiver, args: unknown[]) {
+      const [input, options, callback] = args;
+      if (!(input instanceof URL)) return Reflect.apply(target, receiver, args);
+
+      const requestOptions = { host: undefined, ...urlToHttpOptions(input) };
+      if (typeof options !== 'function') Object.assign(requestOptions, options);
+      // The instrumentation's string overload keeps Node's HTTPS port defaults.
+      return Reflect.apply(target, receiver, [
+        input.href,
+        requestOptions,
+        typeof options === 'function' ? options : callback,
+      ]);
+    },
+    get(target, key, receiver) {
+      if (key !== '__unwrap') return Reflect.get(target, key, receiver);
+      return () => {
+        // OpenTelemetry restores the original only if its own wrapper is installed.
+        if (http[name] !== normalized) return;
+        http[name] = target;
+        unwrap.call(target);
+        process.getBuiltinModule('node:module').syncBuiltinESMExports();
+      };
+    },
+  });
+  normalizedRequests.add(normalized);
+  http[name] = normalized;
+}
+
 export function activateHttpInstrumentation(): void {
-  // OpenTelemetry patches the built-ins when Node loads them. Refresh the ESM
-  // bindings for callers that imported HTTP ahead of configureMonitoring().
-  loadTelemetryModule('node:http');
-  loadTelemetryModule('node:https');
+  // Loading the built-ins installs the OpenTelemetry wrappers. Normalize URL
+  // options before they reach those wrappers, then refresh named ESM imports.
+  const http = loadTelemetryModule<HttpModule>('node:http');
+  const https = loadTelemetryModule<HttpModule>('node:https');
+  normalizeUrlRequests(http, 'request');
+  normalizeUrlRequests(http, 'get');
+  normalizeUrlRequests(https, 'request');
+  normalizeUrlRequests(https, 'get');
   process.getBuiltinModule('node:module').syncBuiltinESMExports();
 }

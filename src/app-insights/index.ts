@@ -1,7 +1,11 @@
 import type * as ApplicationInsights from 'applicationinsights';
 import type * as Resources from '@opentelemetry/resources';
 import type AppInsightConfig from '../interfaces/app-insights-config.js';
-import { enableApplicationLogCollection } from './application-logs.js';
+import {
+  enableApplicationLogCollection,
+  getApplicationLogLevel,
+  restoreApplicationLogLevel,
+} from './application-logs.js';
 import { enableFatalExceptionTracking } from './fatal-exception.js';
 import { httpCorrelation, traceFlagsProcessor } from './http-correlation.js';
 import { activateHttpInstrumentation, loadTelemetryModule } from './runtime.js';
@@ -82,16 +86,28 @@ export class AppInsights {
         },
       });
     }
-    configuration.start();
+    const applicationLogLevel = getApplicationLogLevel();
+    try {
+      configuration.start();
 
-    if (cloudRoleName) {
-      sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
-    }
-    if (useDefaultSdk) {
-      activateHttpInstrumentation();
-      const client = sdk.defaultClient as ApplicationInsights.TelemetryClient;
-      enableApplicationLogCollection(client);
-      enableFatalExceptionTracking(connectionString, client, cloudRoleName);
+      if (cloudRoleName) {
+        sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
+      }
+      if (useDefaultSdk) {
+        activateHttpInstrumentation();
+        const client = sdk.defaultClient as ApplicationInsights.TelemetryClient;
+        const { instrumentationOptions, azureMonitorExporterOptions } = client.config.parseConfig();
+        enableApplicationLogCollection(client, applicationLogLevel, instrumentationOptions?.winston?.enabled !== false);
+        enableFatalExceptionTracking(
+          {
+            ...azureMonitorExporterOptions,
+            connectionString: azureMonitorExporterOptions?.connectionString ?? connectionString,
+          },
+          cloudRoleName,
+        );
+      }
+    } finally {
+      if (useDefaultSdk) restoreApplicationLogLevel(applicationLogLevel);
     }
     sdk.defaultClient.trackTrace({
       message: 'App insights activated',

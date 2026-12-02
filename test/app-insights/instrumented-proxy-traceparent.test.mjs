@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
-import http from 'node:http';
-import https from 'node:https';
+import http, { request as httpRequest } from 'node:http';
+import https, { get as httpsGet } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -200,5 +200,66 @@ test('instrumented proxy correlates gateway errors, outgoing headers and exporte
     });
     assert.equal(status, 504);
     assert.equal(upstreamHeaders['x-review'], 'first, second');
+  });
+
+  await t.test('HTTP URL objects retain decoded credentials', async () => {
+    const authorization = `Basic ${Buffer.from('fixture user:local@value').toString('base64')}`;
+    const target = await listen(
+      http.createServer((req, res) => {
+        res.writeHead(req.headers.authorization === authorization ? 200 : 401);
+        res.end();
+      }),
+    );
+    const url = new URL(`http://${target.host}:${target.port}/url-auth`);
+    url.username = 'fixture user';
+    url.password = 'local@value';
+    const status = await new Promise((resolve, reject) => {
+      http
+        .request(url, (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        })
+        .on('error', reject)
+        .end();
+    });
+    assert.equal(status, 200);
+  });
+
+  await t.test('HTTPS URL objects retain attached headers and explicit options take precedence', async () => {
+    const target = await listen(
+      https.createServer(certificate, (req, res) => {
+        const values = req.headersDistinct['x-review'];
+        const valid = req.method === 'HEAD' && values?.length === 2 && values[0] === 'first' && values[1] === 'second';
+        res.writeHead(valid ? 204 : 400);
+        res.end();
+      }),
+    );
+    const url = new URL(`https://${target.host}/url-options`);
+    url.defaultPort = target.port;
+    url.method = 'GET';
+    url.headers = ['Host', `${target.host}:${target.port}`, 'X-Review', 'first', 'X-Review', 'second'];
+    const status = await new Promise((resolve, reject) => {
+      httpsGet(url, { method: 'HEAD' }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      }).on('error', reject);
+    });
+    assert.equal(status, 204);
+  });
+
+  await t.test('restores and reactivates the native HTTP bindings when the SDK restarts', async () => {
+    const instrumented = http.request;
+    assert.equal(httpRequest, instrumented);
+
+    const { defaultClient } = appInsightsSdk;
+    appInsightsSdk.dispose();
+    await defaultClient.shutdown();
+    assert.equal(http.request, browserRequest);
+    assert.equal(httpRequest, browserRequest);
+
+    new AppInsights().enable(true, connectionString, 'opal-test');
+    assert.notEqual(http.request, browserRequest);
+    assert.notEqual(http.request, instrumented);
+    assert.equal(httpRequest, http.request);
   });
 });

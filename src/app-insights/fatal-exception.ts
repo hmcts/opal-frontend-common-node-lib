@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, rm } from 'node:fs/promises';
+import { readFile, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type * as ApiLogs from '@opentelemetry/api-logs';
-import type { TelemetryClient } from 'applicationinsights';
+import type * as AzureExporter from '@azure/monitor-opentelemetry-exporter';
+import type * as Core from '@opentelemetry/core';
+import type * as Resources from '@opentelemetry/resources';
 import { loadTelemetryModule } from './runtime.js';
 
-type FatalExceptionClient = Pick<TelemetryClient, 'trackException'>;
+type ExporterOptions = AzureExporter.AzureMonitorExporterOptions;
 
 interface FatalException {
   name: string;
@@ -20,19 +21,17 @@ interface FatalException {
 const maxRecords = 32;
 const maxAge = 2 * 24 * 60 * 60 * 1000;
 const recordName = /^\d+-[0-9a-f-]+\.json$/;
-let active: { client: FatalExceptionClient; directory: string } | undefined;
+const claimName = /^(\d+-[0-9a-f-]+\.json)\.([1-9]\d*)-(\d+)-[0-9a-f-]+\.claim$/;
+const processStartedAt = Math.floor(performance.timeOrigin);
+let activeDirectory: string | undefined;
 
-export function enableFatalExceptionTracking(
-  connectionString: string,
-  client: FatalExceptionClient,
-  cloudRoleName?: string | null,
-): void {
-  if (active?.client === client) return;
+export function enableFatalExceptionTracking(options: ExporterOptions, cloudRoleName?: string | null): void {
+  if (!options.connectionString) return;
 
   try {
     const userId = process.getuid?.();
     const scope = createHash('sha256')
-      .update(JSON.stringify([connectionString, cloudRoleName, process.cwd(), userId]))
+      .update(JSON.stringify([options.connectionString, cloudRoleName, process.cwd(), userId]))
       .digest('hex');
     const directory = join(tmpdir(), `opal-fatal-exceptions-${scope}`);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -44,11 +43,11 @@ export function enableFatalExceptionTracking(
       return;
     }
 
-    active = { client, directory };
+    activeDirectory = directory;
     if (!process.listeners('uncaughtExceptionMonitor').includes(persistFatalException)) {
       process.on('uncaughtExceptionMonitor', persistFatalException);
     }
-    void replay(directory, client).catch(() => {
+    void replay(directory, options, cloudRoleName).catch(() => {
       // A replay failure leaves saved exceptions available for the next process.
     });
   } catch {
@@ -57,8 +56,8 @@ export function enableFatalExceptionTracking(
 }
 
 function persistFatalException(value: unknown, origin: NodeJS.UncaughtExceptionOrigin): void {
-  if (!active) return;
-  const { directory } = active;
+  if (!activeDirectory) return;
+  const directory = activeDirectory;
   try {
     const now = new Date();
     const error = value instanceof Error ? value : new Error('A non-Error value was thrown');
@@ -86,47 +85,142 @@ function persistFatalException(value: unknown, origin: NodeJS.UncaughtExceptionO
   }
 }
 
-async function replay(directory: string, client: FatalExceptionClient): Promise<void> {
-  const files = (await readdir(directory)).filter((file) => recordName.test(file));
-  const records = await Promise.all(
-    files.map(async (file) => {
-      const path = join(directory, file);
-      if (Date.now() - Number.parseInt(file, 10) > maxAge) {
-        await rm(path, { force: true });
-        return undefined;
-      }
+async function replay(directory: string, options: ExporterOptions, cloudRoleName?: string | null): Promise<void> {
+  let exporter: ReturnType<typeof createFatalExceptionExporter> | undefined;
+  const send = (record: FatalException) => {
+    exporter ??= createFatalExceptionExporter(options, cloudRoleName);
+    return exporter.send(record);
+  };
+  try {
+    const files = await readdir(directory);
+    await files.reduce((previous, file) => previous.then(() => replayFile(directory, file, send)), Promise.resolve());
+  } finally {
+    await exporter?.shutdown();
+  }
+}
 
-      try {
-        const record = JSON.parse(await readFile(path, 'utf8')) as FatalException;
-        return { path, record };
-      } catch {
-        // Another process may have already replayed and removed the file.
-        return undefined;
-      }
-    }),
+async function replayFile(
+  directory: string,
+  file: string,
+  send: (record: FatalException) => Promise<boolean>,
+): Promise<void> {
+  const claim = claimName.exec(file);
+  const recordFile = claim?.[1] ?? file;
+  if (!recordName.test(recordFile) || (claim && claimOwnerIsRunning(Number(claim[2]), Number(claim[3])))) return;
+
+  const path = join(directory, file);
+  if (Date.now() - Number.parseInt(recordFile, 10) > maxAge) {
+    await rm(path, { force: true });
+    return;
+  }
+
+  // A unique destination also lets multiple restarts safely adopt the same abandoned claim.
+  const claimPath = join(directory, `${recordFile}.${process.pid}-${processStartedAt}-${randomUUID()}.claim`);
+  try {
+    await rename(path, claimPath);
+  } catch {
+    // Another process may have acquired the record first.
+    return;
+  }
+
+  let acknowledged = false;
+  try {
+    const record = JSON.parse(await readFile(claimPath, 'utf8')) as FatalException;
+    acknowledged = await send(record);
+  } catch {
+    // Preserve the record when reading or exporting fails.
+  }
+
+  if (acknowledged) await rm(claimPath, { force: true });
+  else await rename(claimPath, join(directory, recordFile));
+}
+
+function claimOwnerIsRunning(pid: number, startedAt: number): boolean {
+  // A container restart can reuse the current PID.
+  if (pid === process.pid) return startedAt === processStartedAt;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !(error instanceof Error && 'code' in error && error.code === 'ESRCH');
+  }
+}
+
+function createFatalExceptionExporter(options: ExporterOptions, cloudRoleName?: string | null) {
+  const { AzureMonitorLogExporter } = loadTelemetryModule<typeof AzureExporter>(
+    '@azure/monitor-opentelemetry-exporter',
   );
+  const { ExportResultCode, millisToHrTime } = loadTelemetryModule<typeof Core>('@opentelemetry/core');
+  const { defaultResource, resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
+  const resource = cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : defaultResource();
 
-  const paths: string[] = [];
-  for (const entry of records) {
-    if (!entry) continue;
-    const { path, record } = entry;
-    const exception = new Error(record.message);
-    exception.name = record.name;
-    exception.stack = record.stack;
-    client.trackException({
-      exception,
-      time: new Date(record.time),
-      properties: { fatalExceptionTime: record.time, fatalExceptionOrigin: record.origin },
-    });
-    paths.push(path);
-  }
+  let acceptedByIngestion = false;
+  const exporter = new AzureMonitorLogExporter({
+    ...options,
+    // Keep a single retry copy in the library spool until ingestion accepts it.
+    disableOfflineStorage: true,
+    additionalPolicies: [
+      ...(options.additionalPolicies ?? []),
+      {
+        position: 'perCall',
+        policy: {
+          name: 'opalFatalExceptionAcknowledgement',
+          async sendRequest(request, next) {
+            request.timeout ||= 30_000;
+            const response = await next(request);
+            // The exporter can report success for data it drops, including an invalid instrumentation key.
+            if (response.status === 200 && response.bodyAsText) {
+              try {
+                const body = JSON.parse(response.bodyAsText);
+                acceptedByIngestion = body?.itemsReceived === 1 && body.itemsAccepted === 1;
+              } catch {
+                // An unreadable response cannot confirm acceptance.
+              }
+            }
+            return response;
+          },
+        },
+      },
+    ],
+  });
 
-  if (paths.length > 0) {
-    const { logs } = loadTelemetryModule<typeof ApiLogs>('@opentelemetry/api-logs');
-    const provider = logs.getLoggerProvider();
-    // Flush the exception records directly. The shim's flush() starts with metrics and traces.
-    if (!('forceFlush' in provider) || typeof provider.forceFlush !== 'function') return;
-    await provider.forceFlush();
-    await Promise.all(paths.map((path) => rm(path, { force: true })));
-  }
+  return {
+    send(record: FatalException): Promise<boolean> {
+      // Send one exception per request so an acknowledgment applies to exactly one spool record.
+      acceptedByIngestion = false;
+      return new Promise((resolve, reject) => {
+        void exporter
+          .export(
+            [
+              {
+                hrTime: millisToHrTime(Date.parse(record.time)),
+                hrTimeObserved: millisToHrTime(Date.now()),
+                resource,
+                instrumentationScope: { name: 'opal-fatal-exceptions' },
+                attributes: {
+                  '_MS.baseType': 'ExceptionData',
+                  fatalExceptionTime: record.time,
+                  fatalExceptionOrigin: record.origin,
+                },
+                body: {
+                  severityLevel: 'Error',
+                  exceptions: [
+                    {
+                      typeName: record.name,
+                      message: record.message,
+                      stack: record.stack,
+                      hasFullStack: Boolean(record.stack),
+                    },
+                  ],
+                },
+                droppedAttributesCount: 0,
+              },
+            ],
+            (result) => resolve(result.code === ExportResultCode.SUCCESS && acceptedByIngestion),
+          )
+          .catch(reject);
+      });
+    },
+    shutdown: () => exporter.shutdown(),
+  };
 }
