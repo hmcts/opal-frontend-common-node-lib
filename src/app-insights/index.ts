@@ -1,6 +1,8 @@
 import type * as ApplicationInsights from 'applicationinsights';
 import type * as Resources from '@opentelemetry/resources';
 import type AppInsightConfig from '../interfaces/app-insights-config.js';
+import { enableApplicationLogCollection } from './application-logs.js';
+import { enableFatalExceptionTracking } from './fatal-exception.js';
 import { httpCorrelation, traceFlagsProcessor } from './http-correlation.js';
 import { activateHttpInstrumentation, loadTelemetryModule } from './runtime.js';
 
@@ -33,15 +35,6 @@ type AppInsightsSdk = {
     trackTrace: (telemetry: { message: string }) => void;
   };
 };
-
-function observeFatalException(error: Error): void {
-  try {
-    const sdk = loadTelemetryModule<typeof ApplicationInsights>('applicationinsights');
-    sdk.defaultClient?.trackException({ exception: error });
-  } catch {
-    // A telemetry failure must leave Node's fatal error handling intact.
-  }
-}
 
 export class AppInsights {
   constructor(private readonly sdk?: AppInsightsSdk) {}
@@ -91,17 +84,14 @@ export class AppInsights {
     }
     configuration.start();
 
-    if (useDefaultSdk) {
-      activateHttpInstrumentation();
-      if (!process.listeners('uncaughtExceptionMonitor').includes(observeFatalException)) {
-        // The v3 collector handles unhandled rejections, changing Node's default
-        // exit behavior. The monitor observes fatal errors without handling them.
-        process.on('uncaughtExceptionMonitor', observeFatalException);
-      }
-    }
-
     if (cloudRoleName) {
       sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
+    }
+    if (useDefaultSdk) {
+      activateHttpInstrumentation();
+      const client = sdk.defaultClient as ApplicationInsights.TelemetryClient;
+      enableApplicationLogCollection(client);
+      enableFatalExceptionTracking(connectionString, client, cloudRoleName);
     }
     sdk.defaultClient.trackTrace({
       message: 'App insights activated',

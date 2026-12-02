@@ -1,54 +1,21 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import tls from 'node:tls';
-import { gunzipSync } from 'node:zlib';
 import express from 'express';
 import { AppInsights } from '../../dist/app-insights/index.js';
 import opalApiProxy from '../../dist/proxy/opal-api-proxy/index.js';
+import { createLocalCertificate, receiveTelemetry } from './local-ingestion.mjs';
 
 const servers = [];
 const browserRequest = http.request;
 const browserTraceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
 const baseRoute = '/opal-fines-service/minor-creditors';
 let appInsightsSdk;
-
-function createLocalCertificate() {
-  const directory = mkdtempSync(join(tmpdir(), 'opal-ingestion-'));
-  const keyPath = join(directory, 'key.pem');
-  const certPath = join(directory, 'cert.pem');
-  try {
-    execFileSync(
-      'openssl',
-      [
-        'req',
-        '-x509',
-        '-newkey',
-        'rsa:2048',
-        '-nodes',
-        '-days',
-        '1',
-        '-subj',
-        '/CN=127.0.0.1',
-        '-addext',
-        'subjectAltName=IP:127.0.0.1',
-        '-keyout',
-        keyPath,
-        '-out',
-        certPath,
-      ],
-      { stdio: 'ignore' },
-    );
-    return { key: readFileSync(keyPath), cert: readFileSync(certPath, 'utf8') };
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
 
 async function listen(server) {
   servers.push(server);
@@ -99,34 +66,21 @@ after(async () => {
 
 test('instrumented proxy correlates gateway errors, outgoing headers and exported telemetry', async (t) => {
   let upstreamHeaders;
+  let upstreamUrl;
   const upstream = await listen(
     http.createServer((req, res) => {
       upstreamHeaders = req.headers;
+      upstreamUrl = req.url;
       res.writeHead(504, { 'Content-Type': 'text/html' });
       res.end('Gateway Timeout');
     }),
   );
   const envelopes = [];
-  const certificate = createLocalCertificate();
+  const directory = mkdtempSync(join(tmpdir(), 'opal-ingestion-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const certificate = createLocalCertificate(directory);
   tls.setDefaultCACertificates([...tls.getCACertificates('default'), certificate.cert]);
-  const ingestion = await listen(
-    https.createServer(certificate, async (req, res) => {
-      res.setHeader('Content-Type', 'application/json');
-      if (req.url?.includes('/track')) {
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const buffer = Buffer.concat(chunks);
-        const json = req.headers['content-encoding'] === 'gzip' ? gunzipSync(buffer) : buffer;
-        const batch = JSON.parse(json.toString());
-        envelopes.push(...batch);
-        res.end(JSON.stringify({ itemsReceived: batch.length, itemsAccepted: batch.length, errors: [] }));
-      } else {
-        req.resume();
-        res.setHeader('x-ms-qps-subscribed', 'false');
-        res.end('{}');
-      }
-    }),
-  );
+  const ingestion = await listen(https.createServer(certificate, receiveTelemetry(envelopes)));
 
   const app = express();
   app.use((req, _res, next) => {
@@ -140,8 +94,24 @@ test('instrumented proxy correlates gateway errors, outgoing headers and exporte
   process.env.WEBSITE_SITE_NAME = 'local-ingestion-test';
   const endpoint = `https://${ingestion.host}:${ingestion.port}`;
   const connectionString = `InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=${endpoint};LiveEndpoint=${endpoint}`;
-  new AppInsights().enable(true, connectionString, 'opal-test');
   appInsightsSdk = (await import('applicationinsights')).default;
+  const initialSpanAttributes = [];
+  const setAzureMonitorOptions = appInsightsSdk.Configuration.setAzureMonitorOptions;
+  t.mock.method(appInsightsSdk.Configuration, 'setAzureMonitorOptions', (options) =>
+    setAzureMonitorOptions({
+      ...options,
+      spanProcessors: [
+        ...options.spanProcessors,
+        {
+          onStart: (span) => initialSpanAttributes.push({ ...span.attributes }),
+          onEnd() {},
+          async forceFlush() {},
+          async shutdown() {},
+        },
+      ],
+    }),
+  );
+  new AppInsights().enable(true, connectionString, 'opal-test');
   const proxy = await listen(http.createServer(app));
 
   const [, browserTraceId, browserSpanId, browserTraceFlags] = browserTraceparent.split('-');
@@ -199,4 +169,36 @@ test('instrumented proxy correlates gateway errors, outgoing headers and exporte
       assert.equal(serverRequest.tags['ai.cloud.role'], 'opal-test');
     });
   }
+
+  await t.test('removes inbound queries from new spans and forwards the original URL', async () => {
+    const path = `${baseRoute}/query-check`;
+    const query = 'view=local-fixture';
+    const { status } = await request(proxy, `${path}?${query}`, {});
+    assert.equal(status, 504);
+    assert.equal(upstreamUrl, `/minor-creditors/query-check?${query}`);
+    const attributes = initialSpanAttributes.find((item) => item['url.path'] === path);
+    assert.ok(attributes);
+    assert.equal(attributes['url.query'], undefined);
+  });
+
+  await t.test('outgoing requests preserve array-form headers', async () => {
+    const status = await new Promise((resolve, reject) => {
+      http
+        .request(
+          {
+            hostname: upstream.host,
+            port: upstream.port,
+            headers: ['Host', `${upstream.host}:${upstream.port}`, 'X-Review', 'first', 'X-Review', 'second'],
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        )
+        .on('error', reject)
+        .end();
+    });
+    assert.equal(status, 504);
+    assert.equal(upstreamHeaders['x-review'], 'first, second');
+  });
 });

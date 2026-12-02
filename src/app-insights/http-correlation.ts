@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { IncomingMessage, type ClientRequest } from 'node:http';
+import { IncomingMessage, type ClientRequest, type RequestOptions } from 'node:http';
 import type * as OpenTelemetry from '@opentelemetry/api';
 import type { AzureMonitorOpenTelemetryOptions } from 'applicationinsights';
 import { loadTelemetryModule } from './runtime.js';
@@ -24,12 +24,14 @@ export const traceFlagsProcessor: NonNullable<AzureMonitorOpenTelemetryOptions['
 export const httpCorrelation = {
   enabled: true,
 
-  startIncomingSpanHook(request: IncomingMessage): void {
+  startIncomingSpanHook(request: IncomingMessage): OpenTelemetry.Attributes {
+    // The HTTP instrumentation merges hook attributes before creating the span.
+    const attributes = { 'url.query': undefined };
     const { traceparent, tracestate, 'request-id': requestId } = request.headers;
-    if (traceparent || tracestate || typeof requestId !== 'string') return;
+    if (traceparent || tracestate || typeof requestId !== 'string') return attributes;
 
     const legacyId = LEGACY_REQUEST_ID.exec(requestId);
-    if (!legacyId || /^0{32}$/.test(legacyId[1])) return;
+    if (!legacyId || /^0{32}$/.test(legacyId[1])) return attributes;
 
     // W3C requires a 16-digit parent ID. Keep it when one is present and derive
     // one for old hierarchical Request-Ids so their trace root can still be used.
@@ -38,6 +40,12 @@ export const httpCorrelation = {
       leaf && HEX_SPAN_ID.test(leaf) ? leaf : createHash('sha256').update(requestId).digest('hex').slice(0, 16);
     request.headers['traceparent'] = `00-${legacyId[1].toLowerCase()}-${parentId.toLowerCase()}-01`;
     insertedTraceparents.add(request);
+    return attributes;
+  },
+
+  ignoreOutgoingRequestHook(options: RequestOptions): boolean {
+    // The instrumentation copies header arrays to an object, losing their names and values.
+    return Array.isArray(options.headers);
   },
 
   requestHook(span: OpenTelemetry.Span, request: ClientRequest | IncomingMessage): void {
