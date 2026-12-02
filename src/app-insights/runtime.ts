@@ -7,7 +7,7 @@ type HttpInstrumentationOptions = { enabled?: boolean; disableOutgoingRequestIns
 let load: NodeJS.Require | undefined;
 const normalizedRequests = new WeakSet<InstrumentedRequest>();
 
-export function loadTelemetryModule<T>(name: string): T {
+export function getTelemetryRequire(): NodeJS.Require {
   if (!load) {
     // Angular's SSR bundle imports the library before monitoring starts. Use Node's
     // loader so the SDK and its instrumentation can share the native module cache.
@@ -24,7 +24,11 @@ export function loadTelemetryModule<T>(name: string): T {
     }
     load = nodeModule.createRequire(manifest);
   }
-  return load(name) as T;
+  return load;
+}
+
+export function loadTelemetryModule<T>(name: string): T {
+  return getTelemetryRequire()(name) as T;
 }
 
 function normalizeUrlRequests(http: HttpModule, name: keyof HttpModule): void {

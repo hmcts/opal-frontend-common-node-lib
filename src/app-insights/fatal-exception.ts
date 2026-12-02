@@ -27,11 +27,57 @@ const maxRetryDelay = 60_000;
 const maxRetryAfter = 24 * 60 * 60 * 1000;
 const requestTimeout = 30_000;
 const claimLifetime = 60_000;
-const recordName = /^\d+-[0-9a-f-]+\.json$/;
-const claimName = /^(\d+-[0-9a-f-]+\.json)\.([1-9]\d*)-(\d+)-(?:lease-(\d+)-)?[0-9a-f-]+\.claim$/;
+const recordName = /^(\d+-[0-9a-f-]+)(?:\.retry-(\d+))?\.json$/;
+const claimName = /^(.+\.json)\.([1-9]\d*)-(\d+)-(?:lease-(\d+)-)?[0-9a-f-]+\.claim$/;
 const processStartedAt = Math.floor(performance.timeOrigin);
+type ReplayOutcome = { acknowledged: boolean; retryAt: number };
 let activeDirectory: string | undefined;
 let stopActiveTracking: (() => Promise<void>) | undefined;
+
+function getDestination(connectionString: string, { endpoint, host, apiVersion }: ExporterOptions): readonly unknown[] {
+  const fallback = [connectionString, endpoint, host, apiVersion];
+  const fields = new Map<string, string>();
+  for (const field of connectionString.split(';')) {
+    const parts = field.split('=');
+    if (parts.length !== 2) return fallback;
+    const [key, value] = parts;
+    fields.set(key.toLowerCase(), value);
+  }
+
+  const instrumentationKey = fields.get('instrumentationkey');
+  if (!instrumentationKey) return fallback;
+
+  const location = fields.get('location');
+  const suffix = fields.get('endpointsuffix');
+  const locationPrefix = location ? `${location}.` : '';
+  const defaultHost = suffix ? `https://${locationPrefix}dc.${suffix}` : 'https://dc.services.visualstudio.com';
+  const ingestionHost = (fields.get('ingestionendpoint') || defaultHost).trim().replace(/^http:\/\//, 'https://');
+  try {
+    const url = new URL(endpoint ?? `${host ?? ingestionHost.replace(/\/$/, '')}/${apiVersion ?? 'v2.1'}`);
+    if (url.protocol === 'https:' || url.protocol === 'http:') return [instrumentationKey, url.href];
+  } catch {
+    // Keep malformed settings isolated instead of guessing an ingestion destination.
+  }
+  return fallback;
+}
+
+function spoolPath(
+  destination: string | readonly unknown[],
+  cloudRoleName: string | null | undefined,
+  userId?: number,
+): string {
+  const scope = createHash('sha256')
+    .update(JSON.stringify([destination, cloudRoleName, process.cwd(), userId]))
+    .digest('hex');
+  return join(tmpdir(), `opal-fatal-exceptions-${scope}`);
+}
+
+function isPrivateSpool(directory: string, userId?: number): boolean {
+  const permissions = lstatSync(directory, { throwIfNoEntry: false });
+  return Boolean(
+    permissions?.isDirectory() && (userId === undefined || (permissions.uid === userId && !(permissions.mode & 0o077))),
+  );
+}
 
 export function enableFatalExceptionTracking(
   options: ExporterOptions,
@@ -41,30 +87,28 @@ export function enableFatalExceptionTracking(
 
   try {
     const userId = process.getuid?.();
-    const scope = createHash('sha256')
-      .update(JSON.stringify([options.connectionString, cloudRoleName, process.cwd(), userId]))
-      .digest('hex');
-    const directory = join(tmpdir(), `opal-fatal-exceptions-${scope}`);
+    const directory = spoolPath(getDestination(options.connectionString, options), cloudRoleName, userId);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const permissions = lstatSync(directory);
-    if (
-      !permissions.isDirectory() ||
-      (userId !== undefined && (permissions.uid !== userId || permissions.mode & 0o077))
-    ) {
-      return;
+    if (!isPrivateSpool(directory, userId)) return;
+
+    const directories = [directory];
+    // Previous versions keyed files by the raw connection string, without endpoint overrides.
+    if (options.endpoint === undefined && options.host === undefined && options.apiVersion === undefined) {
+      const legacy = spoolPath(options.connectionString, cloudRoleName, userId);
+      if (isPrivateSpool(legacy, userId)) directories.push(legacy);
     }
 
     void stopActiveTracking?.();
     activeDirectory = directory;
     process.on('uncaughtExceptionMonitor', persistFatalException);
-    const stopReplay = startReplay(directory, options, cloudRoleName);
-    const stop = () => {
+    const stopReplays = directories.map((spool) => startReplay(spool, options, cloudRoleName));
+    const stop = async () => {
       if (stopActiveTracking === stop) {
         stopActiveTracking = undefined;
         activeDirectory = undefined;
         process.off('uncaughtExceptionMonitor', persistFatalException);
       }
-      return stopReplay();
+      await Promise.all(stopReplays.map((stopReplay) => stopReplay()));
     };
     stopActiveTracking = stop;
     return stop;
@@ -130,7 +174,8 @@ function startReplay(directory: string, options: ExporterOptions, cloudRoleName?
       .catch(() => 0)
       .then((retryAt) => {
         if (retryAt === undefined || controller.signal.aborted) return;
-        timer = setTimeout(run, Math.max(retryDelay, retryAt - Date.now())).unref();
+        const delay = Math.max(retryDelay, Math.min(retryAt - Date.now(), maxRetryAfter));
+        timer = setTimeout(run, delay).unref();
         retryDelay = Math.min(retryDelay * 2, maxRetryDelay);
       });
   }
@@ -150,23 +195,24 @@ async function replay(
   signal: AbortSignal,
 ): Promise<number | undefined> {
   let exporter: ReturnType<typeof createFatalExceptionExporter> | undefined;
-  const send = async (record: FatalException, deadline: number) => {
-    if (signal.aborted) return false;
+  const send = async (record: FatalException, deadline: number): Promise<ReplayOutcome> => {
+    if (signal.aborted) return { acknowledged: false, retryAt: 0 };
     exporter ??= createFatalExceptionExporter(options, cloudRoleName, signal);
-    return exporter.send(record, deadline);
+    const acknowledged = await exporter.send(record, deadline).catch(() => false);
+    return { acknowledged, retryAt: exporter.retryAt };
   };
   try {
     const files = await readdir(directory);
-    const pending = await files.reduce(
+    const nextRetryAt = await files.reduce(
       (previous, file) =>
-        previous.then(async (pending) => {
-          if (signal.aborted || (exporter?.retryAt ?? 0) > Date.now()) return pending;
-          const recordPending = await replayFile(directory, file, send).catch(() => true);
-          return pending || recordPending;
+        previous.then(async (earliest) => {
+          if (signal.aborted || (exporter?.retryAt ?? 0) > Date.now()) return earliest;
+          const retryAt = await replayFile(directory, file, send).catch(() => 0);
+          return retryAt === undefined ? earliest : Math.min(earliest ?? retryAt, retryAt);
         }),
-      Promise.resolve(false),
+      Promise.resolve<number | undefined>(undefined),
     );
-    return pending ? (exporter?.retryAt ?? 0) : undefined;
+    return nextRetryAt === undefined ? undefined : Math.max(nextRetryAt, exporter?.retryAt ?? 0);
   } finally {
     await exporter?.shutdown();
   }
@@ -175,38 +221,49 @@ async function replay(
 async function replayFile(
   directory: string,
   file: string,
-  send: (record: FatalException, deadline: number) => Promise<boolean>,
-): Promise<boolean> {
+  send: (record: FatalException, deadline: number) => Promise<ReplayOutcome>,
+): Promise<number | undefined> {
   const claim = claimName.exec(file);
   const recordFile = claim?.[1] ?? file;
-  if (!recordName.test(recordFile)) return false;
+  const recordMatch = recordName.exec(recordFile);
+  if (!recordMatch) return undefined;
 
   const path = join(directory, file);
-  if (claim && (await claimIsActive(claim, path))) return true;
+  if (claim && (await claimIsActive(claim, path))) return 0;
   if (Date.now() - Number.parseInt(recordFile, 10) > maxAge) {
     await rm(path, { force: true });
-    return false;
+    return undefined;
   }
 
-  // A unique destination also lets multiple restarts safely adopt the same abandoned claim.
   const now = Date.now();
+  const savedRetryAt = Number(recordMatch[2] ?? 0);
+  if (savedRetryAt > now) return savedRetryAt;
+
+  // A unique destination also lets multiple restarts safely adopt the same abandoned claim.
   const claimPath = join(
     directory,
     `${recordFile}.${process.pid}-${processStartedAt}-lease-${now + claimLifetime}-${randomUUID()}.claim`,
   );
   await rename(path, claimPath);
 
-  let acknowledged = false;
+  let outcome: ReplayOutcome | undefined;
   try {
     const record = JSON.parse(await readFile(claimPath, 'utf8')) as FatalException;
-    acknowledged = await send(record, now + requestTimeout);
+    outcome = await send(record, now + requestTimeout);
   } catch {
     // Preserve the record when reading or exporting fails.
   }
 
-  if (acknowledged) await rm(claimPath, { force: true });
-  else await rename(claimPath, join(directory, recordFile));
-  return !acknowledged;
+  if (outcome?.acknowledged) {
+    await rm(claimPath, { force: true });
+    return undefined;
+  }
+
+  const retryAt = outcome?.retryAt ?? 0;
+  const retrySuffix = retryAt ? `.retry-${retryAt}` : '';
+  // Publishing the deadline and releasing the claim must be one filesystem operation.
+  await rename(claimPath, join(directory, `${recordMatch[1]}${retrySuffix}.json`));
+  return retryAt;
 }
 
 async function claimIsActive(claim: RegExpExecArray, path: string): Promise<boolean> {
@@ -297,6 +354,7 @@ function createFatalExceptionExporter(
       return retryAt;
     },
     send(record: FatalException, deadline: number): Promise<boolean> {
+      retryAt = 0;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return Promise.resolve(false);
       attemptDeadline = deadline;

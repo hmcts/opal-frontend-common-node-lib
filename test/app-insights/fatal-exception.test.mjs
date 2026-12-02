@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:https';
@@ -41,9 +42,10 @@ test('replays fatal exceptions and rejections after a process restarts', async (
 
   const endpoint = `https://127.0.0.1:${server.address().port}`;
   const connectionString = `InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=${endpoint};LiveEndpoint=${endpoint}`;
+  const equivalentConnection = `LiveEndpoint=${endpoint};ingestionendpoint=${endpoint}/;ApplicationId=local-fixture;instrumentationkey=00000000-0000-0000-0000-000000000000`;
   const spanContext = { traceId: '4bf92f3577b34da6a3ce929d0e0e4736', spanId: '00f067aa0ba902b7', traceFlags: 1 };
 
-  for (const [name, message, statement, injected] of [
+  for (const [name, message, statement, injected, legacy] of [
     [
       'uncaughtException',
       'synthetic correlated uncaught exception',
@@ -54,16 +56,17 @@ test('replays fatal exceptions and rejections after a process restarts', async (
     ],
     ['unhandledRejection', 'synthetic unhandled rejection', 'Promise.reject(error);', false],
     ['unhandledRejection', 'synthetic injected SDK rejection', 'Promise.reject(error);', 'sdk'],
-    ['unhandledRejection', 'synthetic injected namespace rejection', 'Promise.reject(error);', 'sdkModule'],
+    ['unhandledRejection', 'synthetic injected namespace rejection', 'Promise.reject(error);', 'sdkModule', true],
   ]) {
     await t.test(message, async () => {
-      const start = `
+      const crashDirectory = mkdtempSync(join(directory, 'case-'));
+      const start = (connection) => `
         import { AppInsights } from ${JSON.stringify(appInsightsUrl)};
-        new AppInsights(${injected || ''}).enable(true, ${JSON.stringify(connectionString)}, 'opal-fatal-test');
+        new AppInsights(${injected || ''}).enable(true, ${JSON.stringify(connection)}, 'opal-fatal-test');
       `;
       const env = {
         ...process.env,
-        TMPDIR: directory,
+        TMPDIR: crashDirectory,
         NODE_EXTRA_CA_CERTS: certificate.certPath,
         APPLICATION_INSIGHTS_NO_STATSBEAT: 'true',
         APPLICATIONINSIGHTS_SDKSTATS_DISABLED: 'true',
@@ -80,7 +83,7 @@ test('replays fatal exceptions and rejections after a process restarts', async (
         import sdk from 'applicationinsights';
         import * as sdkModule from 'applicationinsights';
         import { context, trace } from '@opentelemetry/api';
-        ${start}
+        ${start(connectionString)}
         const error = new TypeError(${JSON.stringify(message)});
         ${statement}
       `);
@@ -90,13 +93,23 @@ test('replays fatal exceptions and rejections after a process restarts', async (
         return true;
       });
       const crashWindowEnd = Date.now();
-      assert.equal(pendingExceptions(directory).length, 1);
+      assert.equal(pendingExceptions(crashDirectory).length, 1);
+
+      if (legacy) {
+        const scope = createHash('sha256')
+          .update(JSON.stringify([connectionString, 'opal-fatal-test', process.cwd(), process.getuid?.()]))
+          .digest('hex');
+        const legacyDirectory = join(crashDirectory, `opal-fatal-exceptions-${scope}`);
+        if (spoolDirectory(crashDirectory) !== legacyDirectory) {
+          renameSync(spoolDirectory(crashDirectory), legacyDirectory);
+        }
+      }
 
       const restart = run(`
         import sdk from 'applicationinsights';
         import * as sdkModule from 'applicationinsights';
         sdk.TelemetryClient.prototype.flush = async () => process.stdout.write('unexpected multi-signal flush');
-        ${start}
+        ${start(legacy ? connectionString : equivalentConnection)}
         process.stdin.resume();
         await new Promise((resolve) => process.stdin.once('end', resolve));
         await sdk.defaultClient.shutdown();
@@ -109,7 +122,7 @@ test('replays fatal exceptions and rejections after a process restarts', async (
         const deadline = Date.now() + 5_000;
         while (!findException() && Date.now() < deadline) await delay(25);
         const envelope = findException();
-        assert.ok(envelope, 'the fatal error must reach ingestion after restart');
+        assert.ok(envelope, legacy ? 'the prior spool must be replayed' : 'equivalent settings must replay the crash');
         assert.equal(envelope.data.baseData.exceptions[0].typeName, 'TypeError');
         assert.equal(envelope.tags['ai.cloud.role'], 'opal-fatal-test');
         assert.equal(envelope.data.baseData.properties.fatalExceptionOrigin, name);
@@ -314,7 +327,7 @@ test('retries a rejected replay when ingestion recovers in the same process', as
 
   const running = fixture.restart();
   await waitFor(
-    () => fixture.attempts.length && fixture.pending()[0] === saved,
+    () => fixture.attempts.length && fixture.pending()[0]?.endsWith('.json'),
     '503 must return the record to the spool',
   );
   healthy = true;
@@ -323,6 +336,38 @@ test('retries a rejected replay when ingestion recovers in the same process', as
   await running;
   assert.ok(acceptedAt - rejectedAt >= 2_000, 'must respect ingestion Retry-After before replaying');
   assert.equal(fixture.attempts.at(-1).data.baseData.exceptions[0].message, 'synthetic fatal exception');
+});
+
+test('shares the ingestion retry deadline with a subsequent worker', async (t) => {
+  let rejectedAt;
+  let acceptedAt;
+  const fixture = await replayFixture(t, (res, body) => {
+    if (rejectedAt === undefined) {
+      rejectedAt = Date.now();
+      res.writeHead(429, { 'Retry-After': '4' }).end('{"message":"Throttled"}');
+    } else {
+      acceptedAt = Date.now();
+      res.end(body);
+    }
+  });
+  await fixture.crash('synthetic fatal exception');
+
+  const first = fixture.restart();
+  await waitFor(
+    () => fixture.attempts.length === 1 && fixture.pending()[0]?.endsWith('.json'),
+    'the throttled exception must return to the spool',
+  );
+  first.child.stdin.end();
+  await first;
+  assert.ok(Date.now() - rejectedAt < 4_000, 'the first worker must exit before the retry deadline');
+
+  const second = fixture.restart();
+  await waitFor(() => fixture.pending().length === 0, 'the second worker must deliver the exception');
+  second.child.stdin.end();
+  await second;
+
+  assert.equal(fixture.attempts.length, 2);
+  assert.ok(acceptedAt - rejectedAt >= 4_000, 'another worker must respect the original Retry-After');
 });
 
 test('recovers expired claims whose PID belongs to a different live process', async (t) => {
