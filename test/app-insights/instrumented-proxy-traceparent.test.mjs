@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import http, { request as httpRequest } from 'node:http';
 import https, { get as httpsGet } from 'node:https';
@@ -6,12 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import tls from 'node:tls';
+import { promisify } from 'node:util';
 import express from 'express';
 import { AppInsights } from '../../dist/app-insights/index.js';
 import opalApiProxy from '../../dist/proxy/opal-api-proxy/index.js';
 import { createLocalCertificate, receiveTelemetry } from './local-ingestion.mjs';
 
 const servers = [];
+const exec = promisify(execFile);
 const browserRequest = http.request;
 const browserTraceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
 const baseRoute = '/opal-fines-service/minor-creditors';
@@ -262,4 +265,64 @@ test('instrumented proxy correlates gateway errors, outgoing headers and exporte
     assert.notEqual(http.request, instrumented);
     assert.equal(httpRequest, http.request);
   });
+
+  for (const [name, outgoingOnly] of [
+    ['preserves a third-party HTTP wrapper when Application Insights HTTP is disabled', false],
+    ['preserves a third-party HTTP wrapper when Application Insights outgoing HTTP is disabled', true],
+  ]) {
+    await t.test(name, async () => {
+      const script = `
+      import assert from 'node:assert/strict';
+      import http from 'node:http';
+      import sdk from 'applicationinsights';
+      import { AppInsights } from './dist/app-insights/index.js';
+
+      if (${outgoingOnly}) {
+        const setOptions = sdk.Configuration.setAzureMonitorOptions;
+        sdk.Configuration.setAzureMonitorOptions = (options) => setOptions({
+          ...options,
+          instrumentationOptions: {
+            ...options.instrumentationOptions,
+            http: { ...options.instrumentationOptions.http, disableOutgoingRequestInstrumentation: true },
+          },
+        });
+      }
+
+      const originalRequest = http.request;
+      const observed = [];
+      function wrappedRequest(...args) {
+        observed.push(args[0]);
+        return originalRequest.apply(this, args);
+      }
+      wrappedRequest.__unwrap = () => { http.request = originalRequest; };
+      http.request = wrappedRequest;
+
+      new AppInsights().enable(true, ${JSON.stringify(connectionString)}, 'opal-test');
+      try {
+        const target = new URL(${JSON.stringify(`http://${upstream.host}:${upstream.port}/http-opt-out`)});
+        await new Promise((resolve, reject) => {
+          http.request(target, (response) => {
+            response.resume();
+            response.on('end', resolve);
+          }).on('error', reject).end();
+        });
+        const resolved = sdk.defaultClient.config.parseConfig().instrumentationOptions.http;
+        assert.equal(resolved.enabled, ${outgoingOnly});
+        assert.equal(Boolean(resolved.disableOutgoingRequestInstrumentation), ${outgoingOnly});
+        assert.deepEqual(observed, [target]);
+      } finally {
+        await sdk.defaultClient.shutdown();
+      }
+      assert.equal(http.request, wrappedRequest);
+    `;
+      await exec(process.execPath, ['--input-type=module', '-e', script], {
+        env: {
+          ...process.env,
+          APPLICATION_INSIGHTS_NO_PATCH_MODULES: outgoingOnly ? '' : 'http',
+          NODE_EXTRA_CA_CERTS: certificate.certPath,
+        },
+        timeout: 15_000,
+      });
+    });
+  }
 });

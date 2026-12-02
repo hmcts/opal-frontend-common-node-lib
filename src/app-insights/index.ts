@@ -40,6 +40,49 @@ type AppInsightsSdk = {
   };
 };
 
+type AzureConfiguration = AppInsightsConfiguration &
+  Partial<Pick<typeof ApplicationInsights.Configuration, 'setAzureMonitorOptions'>>;
+type AzureClient = ApplicationInsights.TelemetryClient;
+const fatalReplayStops = new WeakMap<AzureClient, () => Promise<void>>();
+
+function resolveSdk(supplied?: AppInsightsSdk): AppInsightsSdk {
+  if (!supplied) return loadTelemetryModule<typeof ApplicationInsights>('applicationinsights');
+  // An ESM namespace snapshots the CJS defaultClient before setup. Use its live CJS export.
+  const commonJsSdk = (supplied as AppInsightsSdk & { default?: AppInsightsSdk }).default;
+  return commonJsSdk?.setup === supplied.setup ? commonJsSdk : supplied;
+}
+
+function getAzureClient(sdk: AppInsightsSdk, configuration: AzureConfiguration): AzureClient | undefined {
+  const client = sdk.defaultClient as Partial<AzureClient> | undefined;
+  if (
+    typeof configuration.setAzureMonitorOptions === 'function' &&
+    typeof client?.config?.parseConfig === 'function' &&
+    typeof client.shutdown === 'function'
+  ) {
+    return client as AzureClient;
+  }
+  return undefined;
+}
+
+function startAzureTelemetry(
+  client: AzureClient,
+  connectionString: string,
+  cloudRoleName: string | null,
+  applicationLogLevel: string | undefined,
+): void {
+  const { instrumentationOptions, azureMonitorExporterOptions } = client.config.parseConfig();
+  activateHttpInstrumentation(instrumentationOptions?.http);
+  enableApplicationLogCollection(client, applicationLogLevel, instrumentationOptions?.winston?.enabled !== false);
+  const stop = enableFatalExceptionTracking(
+    {
+      ...azureMonitorExporterOptions,
+      connectionString: azureMonitorExporterOptions?.connectionString ?? connectionString,
+    },
+    cloudRoleName,
+  );
+  if (stop) fatalReplayStops.set(client, stop);
+}
+
 export class AppInsights {
   constructor(private readonly sdk?: AppInsightsSdk) {}
 
@@ -52,28 +95,34 @@ export class AppInsights {
       // Keep the library's explicit SDK configuration, including fatal error handling.
       process.env['APPLICATIONINSIGHTS_CONFIGURATION_CONTENT'] = '{}';
     }
-    const sdk = this.sdk ?? loadTelemetryModule<typeof ApplicationInsights>('applicationinsights');
-    const configuration = sdk
-      .setup(connectionString)
+    const sdk = resolveSdk(this.sdk);
+    const setup = sdk.setup(connectionString) as AzureConfiguration;
+    const client = getAzureClient(sdk, setup);
+    const configuration = setup
       .setDistributedTracingMode(sdk.DistributedTracingModes.AI_AND_W3C)
       .setAutoCollectRequests(true)
       .setAutoCollectPerformance(true, false)
-      .setAutoCollectExceptions(!useDefaultSdk)
+      .setAutoCollectExceptions(!client)
       .setAutoCollectDependencies(true)
       .setAutoCollectConsole(true, false)
       .setAutoCollectPreAggregatedMetrics(true)
       .setSendLiveMetrics(true)
       .setInternalLogging(false, true)
-      .enableWebInstrumentation(false);
+      .enableWebInstrumentation(false) as AzureConfiguration;
 
-    const azureConfiguration = configuration as AppInsightsConfiguration &
-      Partial<Pick<typeof ApplicationInsights.Configuration, 'setAzureMonitorOptions'>>;
-    if (azureConfiguration.setAzureMonitorOptions) {
+    if (configuration.setAzureMonitorOptions) {
       const { resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
-      azureConfiguration.setAzureMonitorOptions({
+      configuration.setAzureMonitorOptions({
         tracesPerSecond: 0,
         resource: cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : undefined,
-        spanProcessors: [traceFlagsProcessor],
+        spanProcessors: [
+          {
+            ...traceFlagsProcessor,
+            async shutdown() {
+              if (client) await fatalReplayStops.get(client)?.();
+            },
+          },
+        ],
         // The shim uses this list when applying NO_DIAGNOSTIC_CHANNEL and NO_PATCH_MODULES.
         instrumentationOptions: {
           http: httpCorrelation,
@@ -93,21 +142,9 @@ export class AppInsights {
       if (cloudRoleName) {
         sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
       }
-      if (useDefaultSdk) {
-        activateHttpInstrumentation();
-        const client = sdk.defaultClient as ApplicationInsights.TelemetryClient;
-        const { instrumentationOptions, azureMonitorExporterOptions } = client.config.parseConfig();
-        enableApplicationLogCollection(client, applicationLogLevel, instrumentationOptions?.winston?.enabled !== false);
-        enableFatalExceptionTracking(
-          {
-            ...azureMonitorExporterOptions,
-            connectionString: azureMonitorExporterOptions?.connectionString ?? connectionString,
-          },
-          cloudRoleName,
-        );
-      }
+      if (client) startAzureTelemetry(client, connectionString, cloudRoleName, applicationLogLevel);
     } finally {
-      if (useDefaultSdk) restoreApplicationLogLevel(applicationLogLevel);
+      if (client) restoreApplicationLogLevel(applicationLogLevel);
     }
     sdk.defaultClient.trackTrace({
       message: 'App insights activated',

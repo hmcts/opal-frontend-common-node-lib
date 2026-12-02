@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, rename, rm } from 'node:fs/promises';
+import { lstat, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as AzureExporter from '@azure/monitor-opentelemetry-exporter';
+import type * as OpenTelemetry from '@opentelemetry/api';
 import type * as Core from '@opentelemetry/core';
 import type * as Resources from '@opentelemetry/resources';
 import { loadTelemetryModule } from './runtime.js';
@@ -16,16 +17,26 @@ interface FatalException {
   stack?: string;
   time: string;
   origin: NodeJS.UncaughtExceptionOrigin;
+  spanContext?: OpenTelemetry.SpanContext;
 }
 
 const maxRecords = 32;
 const maxAge = 2 * 24 * 60 * 60 * 1000;
+const initialRetryDelay = 1_000;
+const maxRetryDelay = 60_000;
+const maxRetryAfter = 24 * 60 * 60 * 1000;
+const requestTimeout = 30_000;
+const claimLifetime = 60_000;
 const recordName = /^\d+-[0-9a-f-]+\.json$/;
-const claimName = /^(\d+-[0-9a-f-]+\.json)\.([1-9]\d*)-(\d+)-[0-9a-f-]+\.claim$/;
+const claimName = /^(\d+-[0-9a-f-]+\.json)\.([1-9]\d*)-(\d+)-(?:lease-(\d+)-)?[0-9a-f-]+\.claim$/;
 const processStartedAt = Math.floor(performance.timeOrigin);
 let activeDirectory: string | undefined;
+let stopActiveTracking: (() => Promise<void>) | undefined;
 
-export function enableFatalExceptionTracking(options: ExporterOptions, cloudRoleName?: string | null): void {
+export function enableFatalExceptionTracking(
+  options: ExporterOptions,
+  cloudRoleName?: string | null,
+): (() => Promise<void>) | undefined {
   if (!options.connectionString) return;
 
   try {
@@ -43,16 +54,38 @@ export function enableFatalExceptionTracking(options: ExporterOptions, cloudRole
       return;
     }
 
+    void stopActiveTracking?.();
     activeDirectory = directory;
-    if (!process.listeners('uncaughtExceptionMonitor').includes(persistFatalException)) {
-      process.on('uncaughtExceptionMonitor', persistFatalException);
-    }
-    void replay(directory, options, cloudRoleName).catch(() => {
-      // A replay failure leaves saved exceptions available for the next process.
-    });
+    process.on('uncaughtExceptionMonitor', persistFatalException);
+    const stopReplay = startReplay(directory, options, cloudRoleName);
+    const stop = () => {
+      if (stopActiveTracking === stop) {
+        stopActiveTracking = undefined;
+        activeDirectory = undefined;
+        process.off('uncaughtExceptionMonitor', persistFatalException);
+      }
+      return stopReplay();
+    };
+    stopActiveTracking = stop;
+    return stop;
   } catch {
     // Telemetry setup must tolerate unavailable local storage.
+    return undefined;
   }
+}
+
+function getCrashSpanContext(): OpenTelemetry.SpanContext | undefined {
+  try {
+    const { trace, isSpanContextValid } = loadTelemetryModule<typeof OpenTelemetry>('@opentelemetry/api');
+    const span = trace.getActiveSpan()?.spanContext();
+    if (span && isSpanContextValid(span)) {
+      const { traceId, spanId, traceFlags } = span;
+      return { traceId, spanId, traceFlags };
+    }
+  } catch {
+    // A context lookup failure must not prevent the crash record from being saved.
+  }
+  return undefined;
 }
 
 function persistFatalException(value: unknown, origin: NodeJS.UncaughtExceptionOrigin): void {
@@ -67,6 +100,7 @@ function persistFatalException(value: unknown, origin: NodeJS.UncaughtExceptionO
       stack: error.stack?.slice(0, 32_768),
       time: now.toISOString(),
       origin,
+      spanContext: getCrashSpanContext(),
     };
     const path = join(directory, `${now.getTime()}-${randomUUID()}.json`);
     const stagingPath = `${path}.tmp`;
@@ -85,15 +119,54 @@ function persistFatalException(value: unknown, origin: NodeJS.UncaughtExceptionO
   }
 }
 
-async function replay(directory: string, options: ExporterOptions, cloudRoleName?: string | null): Promise<void> {
+function startReplay(directory: string, options: ExporterOptions, cloudRoleName?: string | null) {
+  const controller = new AbortController();
+  let running: Promise<void>;
+  let timer: NodeJS.Timeout | undefined;
+  let retryDelay = initialRetryDelay;
+
+  function run() {
+    running = replay(directory, options, cloudRoleName, controller.signal)
+      .catch(() => 0)
+      .then((retryAt) => {
+        if (retryAt === undefined || controller.signal.aborted) return;
+        timer = setTimeout(run, Math.max(retryDelay, retryAt - Date.now())).unref();
+        retryDelay = Math.min(retryDelay * 2, maxRetryDelay);
+      });
+  }
+
+  run();
+  return () => {
+    controller.abort();
+    clearTimeout(timer);
+    return running;
+  };
+}
+
+async function replay(
+  directory: string,
+  options: ExporterOptions,
+  cloudRoleName: string | null | undefined,
+  signal: AbortSignal,
+): Promise<number | undefined> {
   let exporter: ReturnType<typeof createFatalExceptionExporter> | undefined;
-  const send = (record: FatalException) => {
-    exporter ??= createFatalExceptionExporter(options, cloudRoleName);
-    return exporter.send(record);
+  const send = async (record: FatalException, deadline: number) => {
+    if (signal.aborted) return false;
+    exporter ??= createFatalExceptionExporter(options, cloudRoleName, signal);
+    return exporter.send(record, deadline);
   };
   try {
     const files = await readdir(directory);
-    await files.reduce((previous, file) => previous.then(() => replayFile(directory, file, send)), Promise.resolve());
+    const pending = await files.reduce(
+      (previous, file) =>
+        previous.then(async (pending) => {
+          if (signal.aborted || (exporter?.retryAt ?? 0) > Date.now()) return pending;
+          const recordPending = await replayFile(directory, file, send).catch(() => true);
+          return pending || recordPending;
+        }),
+      Promise.resolve(false),
+    );
+    return pending ? (exporter?.retryAt ?? 0) : undefined;
   } finally {
     await exporter?.shutdown();
   }
@@ -102,37 +175,44 @@ async function replay(directory: string, options: ExporterOptions, cloudRoleName
 async function replayFile(
   directory: string,
   file: string,
-  send: (record: FatalException) => Promise<boolean>,
-): Promise<void> {
+  send: (record: FatalException, deadline: number) => Promise<boolean>,
+): Promise<boolean> {
   const claim = claimName.exec(file);
   const recordFile = claim?.[1] ?? file;
-  if (!recordName.test(recordFile) || (claim && claimOwnerIsRunning(Number(claim[2]), Number(claim[3])))) return;
+  if (!recordName.test(recordFile)) return false;
 
   const path = join(directory, file);
+  if (claim && (await claimIsActive(claim, path))) return true;
   if (Date.now() - Number.parseInt(recordFile, 10) > maxAge) {
     await rm(path, { force: true });
-    return;
+    return false;
   }
 
   // A unique destination also lets multiple restarts safely adopt the same abandoned claim.
-  const claimPath = join(directory, `${recordFile}.${process.pid}-${processStartedAt}-${randomUUID()}.claim`);
-  try {
-    await rename(path, claimPath);
-  } catch {
-    // Another process may have acquired the record first.
-    return;
-  }
+  const now = Date.now();
+  const claimPath = join(
+    directory,
+    `${recordFile}.${process.pid}-${processStartedAt}-lease-${now + claimLifetime}-${randomUUID()}.claim`,
+  );
+  await rename(path, claimPath);
 
   let acknowledged = false;
   try {
     const record = JSON.parse(await readFile(claimPath, 'utf8')) as FatalException;
-    acknowledged = await send(record);
+    acknowledged = await send(record, now + requestTimeout);
   } catch {
     // Preserve the record when reading or exporting fails.
   }
 
   if (acknowledged) await rm(claimPath, { force: true });
   else await rename(claimPath, join(directory, recordFile));
+  return !acknowledged;
+}
+
+async function claimIsActive(claim: RegExpExecArray, path: string): Promise<boolean> {
+  // Leave enough time for a send to abort before another process can take the record.
+  const expiresAt = claim[4] ? Number(claim[4]) : (await lstat(path)).ctimeMs + claimLifetime;
+  return expiresAt > Date.now() && claimOwnerIsRunning(Number(claim[2]), Number(claim[3]));
 }
 
 function claimOwnerIsRunning(pid: number, startedAt: number): boolean {
@@ -146,7 +226,18 @@ function claimOwnerIsRunning(pid: number, startedAt: number): boolean {
   }
 }
 
-function createFatalExceptionExporter(options: ExporterOptions, cloudRoleName?: string | null) {
+function getRetryAt(status: number, header: string | undefined): number {
+  if (!header || (status !== 429 && status !== 503)) return 0;
+  const now = Date.now();
+  const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
+  return delay > 0 ? now + Math.min(delay, maxRetryAfter) : 0;
+}
+
+function createFatalExceptionExporter(
+  options: ExporterOptions,
+  cloudRoleName: string | null | undefined,
+  signal: AbortSignal,
+) {
   const { AzureMonitorLogExporter } = loadTelemetryModule<typeof AzureExporter>(
     '@azure/monitor-opentelemetry-exporter',
   );
@@ -155,10 +246,14 @@ function createFatalExceptionExporter(options: ExporterOptions, cloudRoleName?: 
   const resource = cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : defaultResource();
 
   let acceptedByIngestion = false;
+  let retryAt = 0;
+  let attemptDeadline: number;
+  let attemptSignal: AbortSignal;
   const exporter = new AzureMonitorLogExporter({
     ...options,
-    // Keep a single retry copy in the library spool until ingestion accepts it.
+    // The library spool owns retries and retains the record until ingestion accepts it.
     disableOfflineStorage: true,
+    retryOptions: { maxRetries: 0 },
     additionalPolicies: [
       ...(options.additionalPolicies ?? []),
       {
@@ -166,8 +261,21 @@ function createFatalExceptionExporter(options: ExporterOptions, cloudRoleName?: 
         policy: {
           name: 'opalFatalExceptionAcknowledgement',
           async sendRequest(request, next) {
-            request.timeout ||= 30_000;
-            const response = await next(request);
+            const remaining = attemptDeadline - Date.now();
+            if (remaining <= 0) throw new Error('Fatal exception replay timed out');
+            const timeout = request.timeout;
+            // The transport's own timeout can outlive a failed request. Use the abort signal for both limits.
+            request.timeout = 0;
+            request.abortSignal =
+              timeout > 0 && timeout < remaining
+                ? AbortSignal.any([attemptSignal, AbortSignal.timeout(Math.ceil(timeout))])
+                : attemptSignal;
+            const response = await next(request).catch((error: { response?: Awaited<ReturnType<typeof next>> }) => {
+              if (error?.response)
+                retryAt = getRetryAt(error.response.status, error.response.headers.get('retry-after'));
+              throw error;
+            });
+            retryAt = getRetryAt(response.status, response.headers.get('retry-after'));
             // The exporter can report success for data it drops, including an invalid instrumentation key.
             if (response.status === 200 && response.bodyAsText) {
               try {
@@ -185,7 +293,14 @@ function createFatalExceptionExporter(options: ExporterOptions, cloudRoleName?: 
   });
 
   return {
-    send(record: FatalException): Promise<boolean> {
+    get retryAt() {
+      return retryAt;
+    },
+    send(record: FatalException, deadline: number): Promise<boolean> {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return Promise.resolve(false);
+      attemptDeadline = deadline;
+      attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
       // Send one exception per request so an acknowledgment applies to exactly one spool record.
       acceptedByIngestion = false;
       return new Promise((resolve, reject) => {
@@ -196,6 +311,7 @@ function createFatalExceptionExporter(options: ExporterOptions, cloudRoleName?: 
                 hrTime: millisToHrTime(Date.parse(record.time)),
                 hrTimeObserved: millisToHrTime(Date.now()),
                 resource,
+                spanContext: record.spanContext,
                 instrumentationScope: { name: 'opal-fatal-exceptions' },
                 attributes: {
                   '_MS.baseType': 'ExceptionData',

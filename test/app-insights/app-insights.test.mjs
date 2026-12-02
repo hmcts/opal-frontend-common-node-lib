@@ -15,7 +15,6 @@ test('configures Application Insights to propagate W3C trace context', () => {
     'setAutoCollectPreAggregatedMetrics',
     'setSendLiveMetrics',
     'setInternalLogging',
-    'enableWebInstrumentation',
   ];
 
   for (const method of fluentMethods) {
@@ -24,9 +23,14 @@ test('configures Application Insights to propagate W3C trace context', () => {
       return configuration;
     };
   }
-  configuration.start = () => calls.push(['start']);
+  configuration.start = () => assert.fail('Initial configuration started');
+  configuration.enableWebInstrumentation = (enabled) => {
+    calls.push(['enableWebInstrumentation', enabled]);
+    return { ...configuration, start: () => calls.push(['start']) };
+  };
 
   const sdk = {
+    default: { setup: () => assert.fail('Unrelated default export called') },
     DistributedTracingModes: { AI_AND_W3C: 1 },
     defaultClient: {
       context: {
@@ -49,6 +53,10 @@ test('configures Application Insights to propagate W3C trace context', () => {
   ]);
   assert.deepEqual(calls.at(-2), ['start']);
   assert.deepEqual(calls.at(-1), ['trackTrace', { message: 'App insights activated' }]);
+  assert.deepEqual(
+    calls.find(([method]) => method === 'setAutoCollectExceptions'),
+    ['setAutoCollectExceptions', true],
+  );
   assert.equal(sdk.defaultClient.context.tags['ai.cloud.role'], 'opal-frontend');
   assert.deepEqual(config, {
     enabled: true,

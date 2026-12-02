@@ -2,6 +2,7 @@ import { pathToFileURL, urlToHttpOptions } from 'node:url';
 
 type HttpModule = Pick<typeof import('node:http'), 'request' | 'get'>;
 type InstrumentedRequest = HttpModule['request'] & { __unwrap?: () => void };
+type HttpInstrumentationOptions = { enabled?: boolean; disableOutgoingRequestInstrumentation?: boolean };
 
 let load: NodeJS.Require | undefined;
 const normalizedRequests = new WeakSet<InstrumentedRequest>();
@@ -60,11 +61,15 @@ function normalizeUrlRequests(http: HttpModule, name: keyof HttpModule): void {
   http[name] = normalized;
 }
 
-export function activateHttpInstrumentation(): void {
+export function activateHttpInstrumentation(options: HttpInstrumentationOptions | undefined): void {
+  if (!options?.enabled) return;
+
   // Loading the built-ins installs the OpenTelemetry wrappers. Normalize URL
   // options before they reach those wrappers, then refresh named ESM imports.
   const http = loadTelemetryModule<HttpModule>('node:http');
   const https = loadTelemetryModule<HttpModule>('node:https');
+  if (options.disableOutgoingRequestInstrumentation) return;
+
   normalizeUrlRequests(http, 'request');
   normalizeUrlRequests(http, 'get');
   normalizeUrlRequests(https, 'request');
