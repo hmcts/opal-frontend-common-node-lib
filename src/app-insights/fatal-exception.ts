@@ -77,7 +77,7 @@ function persistFatalException(value: unknown, origin: NodeJS.UncaughtExceptionO
     renameSync(stagingPath, path);
     const files = readdirSync(directory)
       .filter((file) => recordName.test(file))
-      .sort();
+      .sort((left, right) => left.localeCompare(right));
     for (const file of files.slice(0, Math.max(0, files.length - maxRecords))) {
       rmSync(join(directory, file), { force: true });
     }
@@ -87,22 +87,29 @@ function persistFatalException(value: unknown, origin: NodeJS.UncaughtExceptionO
 }
 
 async function replay(directory: string, client: FatalExceptionClient): Promise<void> {
-  const paths: string[] = [];
-  for (const file of await readdir(directory)) {
-    if (!recordName.test(file)) continue;
-    const path = join(directory, file);
-    if (Date.now() - Number.parseInt(file, 10) > maxAge) {
-      await rm(path, { force: true });
-      continue;
-    }
+  const files = (await readdir(directory)).filter((file) => recordName.test(file));
+  const records = await Promise.all(
+    files.map(async (file) => {
+      const path = join(directory, file);
+      if (Date.now() - Number.parseInt(file, 10) > maxAge) {
+        await rm(path, { force: true });
+        return undefined;
+      }
 
-    let record: FatalException;
-    try {
-      record = JSON.parse(await readFile(path, 'utf8')) as FatalException;
-    } catch {
-      // Another process may have already replayed and removed the file.
-      continue;
-    }
+      try {
+        const record = JSON.parse(await readFile(path, 'utf8')) as FatalException;
+        return { path, record };
+      } catch {
+        // Another process may have already replayed and removed the file.
+        return undefined;
+      }
+    }),
+  );
+
+  const paths: string[] = [];
+  for (const entry of records) {
+    if (!entry) continue;
+    const { path, record } = entry;
     const exception = new Error(record.message);
     exception.name = record.name;
     exception.stack = record.stack;

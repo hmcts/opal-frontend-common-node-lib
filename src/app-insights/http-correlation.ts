@@ -21,26 +21,29 @@ export const traceFlagsProcessor: NonNullable<AzureMonitorOpenTelemetryOptions['
   async shutdown() {},
 };
 
+function applyLegacyTraceparent(request: IncomingMessage): void {
+  const { traceparent, tracestate, 'request-id': requestId } = request.headers;
+  if (traceparent || tracestate || typeof requestId !== 'string') return;
+
+  const legacyId = LEGACY_REQUEST_ID.exec(requestId);
+  if (!legacyId || /^0{32}$/.test(legacyId[1])) return;
+
+  // W3C requires a 16-digit parent ID. Keep it when one is present and derive
+  // one for old hierarchical Request-Ids so their trace root can still be used.
+  const leaf = (legacyId[2] ?? '').split('.').findLast(Boolean);
+  const parentId =
+    leaf && HEX_SPAN_ID.test(leaf) ? leaf : createHash('sha256').update(requestId).digest('hex').slice(0, 16);
+  request.headers['traceparent'] = `00-${legacyId[1].toLowerCase()}-${parentId.toLowerCase()}-01`;
+  insertedTraceparents.add(request);
+}
+
 export const httpCorrelation = {
   enabled: true,
 
   startIncomingSpanHook(request: IncomingMessage): OpenTelemetry.Attributes {
+    applyLegacyTraceparent(request);
     // The HTTP instrumentation merges hook attributes before creating the span.
-    const attributes = { 'url.query': undefined };
-    const { traceparent, tracestate, 'request-id': requestId } = request.headers;
-    if (traceparent || tracestate || typeof requestId !== 'string') return attributes;
-
-    const legacyId = LEGACY_REQUEST_ID.exec(requestId);
-    if (!legacyId || /^0{32}$/.test(legacyId[1])) return attributes;
-
-    // W3C requires a 16-digit parent ID. Keep it when one is present and derive
-    // one for old hierarchical Request-Ids so their trace root can still be used.
-    const leaf = (legacyId[2] ?? '').split('.').findLast(Boolean);
-    const parentId =
-      leaf && HEX_SPAN_ID.test(leaf) ? leaf : createHash('sha256').update(requestId).digest('hex').slice(0, 16);
-    request.headers['traceparent'] = `00-${legacyId[1].toLowerCase()}-${parentId.toLowerCase()}-01`;
-    insertedTraceparents.add(request);
-    return attributes;
+    return { 'url.query': undefined };
   },
 
   ignoreOutgoingRequestHook(options: RequestOptions): boolean {

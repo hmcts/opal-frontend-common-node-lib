@@ -13,7 +13,7 @@ import { createLocalCertificate, receiveTelemetry } from './local-ingestion.mjs'
 
 test('leaves unsupported and immutable logging transports alone', (t) => {
   const logger = t.mock.method(Logger, 'getLogger', () => ({}));
-  const client = { config: { noPatchModules: '' }, trackTrace: () => assert.fail('Unexpected log export') };
+  const client = { config: { parseConfig: () => ({}) }, trackTrace: () => assert.fail('Unexpected log export') };
   assert.doesNotThrow(() => enableApplicationLogCollection(client));
 
   const log = () => {};
@@ -24,15 +24,12 @@ test('leaves unsupported and immutable logging transports alone', (t) => {
   assert.equal(console.log, log);
 });
 
-test('respects the SDK opt-out for external logger instrumentation', (t) => {
+test('respects the resolved Winston instrumentation opt-out', (t) => {
   const logger = t.mock.method(Logger, 'getLogger', () => ({}));
-  for (const config of [
-    { noDiagnosticChannel: true, noPatchModules: '' },
-    { noPatchModules: 'redis,winston' },
-    { enableAutoCollectExternalLoggers: false, noPatchModules: '' },
-  ]) {
-    enableApplicationLogCollection({ config, trackTrace: () => assert.fail('Unexpected log export') });
-  }
+  enableApplicationLogCollection({
+    config: { parseConfig: () => ({ instrumentationOptions: { winston: { enabled: false } } }) },
+    trackTrace: () => assert.fail('Unexpected log export'),
+  });
   assert.equal(logger.mock.callCount(), 0);
 });
 

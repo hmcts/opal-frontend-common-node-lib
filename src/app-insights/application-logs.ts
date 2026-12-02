@@ -35,14 +35,8 @@ function safeMessage(logger: string, message: string): string {
 }
 
 export function enableApplicationLogCollection(client: Pick<TelemetryClient, 'config' | 'trackTrace'>): void {
-  const { enableAutoCollectExternalLoggers, noDiagnosticChannel, noPatchModules } = client.config;
-  if (
-    enableAutoCollectExternalLoggers === false ||
-    noDiagnosticChannel ||
-    noPatchModules.split(',').includes('winston')
-  ) {
-    return;
-  }
+  const { instrumentationOptions } = client.config.parseConfig();
+  if (instrumentationOptions?.winston?.enabled === false) return;
 
   // Use the import shared by the library and Angular's server bundle. A native
   // require could load a second Winston copy and miss the loggers already created.
