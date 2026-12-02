@@ -1,35 +1,56 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
+import tls from 'node:tls';
+import { gunzipSync } from 'node:zlib';
 import express from 'express';
-import appInsights from 'applicationinsights';
+import { AppInsights } from '../../dist/app-insights/index.js';
 import opalApiProxy from '../../dist/proxy/opal-api-proxy/index.js';
 
 const servers = [];
+const browserRequest = http.request;
 const browserTraceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+const baseRoute = '/opal-fines-service/minor-creditors';
+let appInsightsSdk;
 
-function configureInstrumentedApplicationInsights() {
-  appInsights
-    .setup('InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=http://127.0.0.1:1')
-    .setDistributedTracingMode(appInsights.DistributedTracingModes.AI_AND_W3C)
-    .setAutoCollectRequests(true)
-    .setAutoCollectDependencies(true)
-    .setAutoCollectExceptions(false)
-    .setAutoCollectPerformance(false, false)
-    .setAutoCollectConsole(false, false)
-    .setAutoCollectPreAggregatedMetrics(false)
-    .setAutoCollectHeartbeat(false)
-    .setSendLiveMetrics(false)
-    .setUseDiskRetryCaching(false)
-    .enableWebInstrumentation(false)
-    .start();
-
-  appInsights.defaultClient.trackRequest = () => undefined;
-  appInsights.defaultClient.trackDependency = () => undefined;
+function createLocalCertificate() {
+  const directory = mkdtempSync(join(tmpdir(), 'opal-ingestion-'));
+  const keyPath = join(directory, 'key.pem');
+  const certPath = join(directory, 'cert.pem');
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-days',
+        '1',
+        '-subj',
+        '/CN=127.0.0.1',
+        '-addext',
+        'subjectAltName=IP:127.0.0.1',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+      ],
+      { stdio: 'ignore' },
+    );
+    return { key: readFileSync(keyPath), cert: readFileSync(certPath, 'utf8') };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
-async function listen(handler) {
-  const server = http.createServer(handler);
+async function listen(server) {
   servers.push(server);
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -44,40 +65,68 @@ async function listen(handler) {
   };
 }
 
-async function request({ host, port }, headers) {
+async function request({ host, port }, path, headers) {
   return new Promise((resolve, reject) => {
-    http
-      .request(
-        {
-          hostname: host,
-          port,
-          path: '/opal-fines-service/minor-creditors',
-          headers,
-          disableAppInsightsAutoCollection: true,
-        },
-        (res) => {
-          res.resume();
-          res.on('end', () => resolve(res.statusCode));
-        },
-      )
+    browserRequest(
+      {
+        hostname: host,
+        port,
+        path,
+        headers,
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => {
+          try {
+            resolve({ status: res.statusCode, body: JSON.parse(body) });
+          } catch (error) {
+            reject(error);
+          }
+        });
+      },
+    )
       .on('error', reject)
       .end();
   });
 }
 
 after(async () => {
+  await appInsightsSdk?.defaultClient?.shutdown();
   await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
 });
 
-test('instrumented proxy sends a child traceparent header upstream', async () => {
-  configureInstrumentedApplicationInsights();
-
-  let upstreamTraceparent;
-  const upstream = await listen((req, res) => {
-    upstreamTraceparent = req.headers.traceparent;
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end('{}');
-  });
+test('instrumented proxy correlates gateway errors, outgoing headers and exported telemetry', async (t) => {
+  let upstreamHeaders;
+  const upstream = await listen(
+    http.createServer((req, res) => {
+      upstreamHeaders = req.headers;
+      res.writeHead(504, { 'Content-Type': 'text/html' });
+      res.end('Gateway Timeout');
+    }),
+  );
+  const envelopes = [];
+  const certificate = createLocalCertificate();
+  tls.setDefaultCACertificates([...tls.getCACertificates('default'), certificate.cert]);
+  const ingestion = await listen(
+    https.createServer(certificate, async (req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url?.includes('/track')) {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const buffer = Buffer.concat(chunks);
+        const json = req.headers['content-encoding'] === 'gzip' ? gunzipSync(buffer) : buffer;
+        const batch = JSON.parse(json.toString());
+        envelopes.push(...batch);
+        res.end(JSON.stringify({ itemsReceived: batch.length, itemsAccepted: batch.length, errors: [] }));
+      } else {
+        req.resume();
+        res.setHeader('x-ms-qps-subscribed', 'false');
+        res.end('{}');
+      }
+    }),
+  );
 
   const app = express();
   app.use((req, _res, next) => {
@@ -85,16 +134,69 @@ test('instrumented proxy sends a child traceparent header upstream', async () =>
     next();
   });
   app.use('/opal-fines-service', opalApiProxy(`http://${upstream.host}:${upstream.port}`, false, 100));
-  const proxy = await listen(app);
 
-  const statusCode = await request(proxy, { traceparent: browserTraceparent });
+  process.env.APPLICATION_INSIGHTS_NO_STATSBEAT = 'true';
+  process.env.APPLICATIONINSIGHTS_SDKSTATS_DISABLED = 'true';
+  process.env.WEBSITE_SITE_NAME = 'local-ingestion-test';
+  const endpoint = `https://${ingestion.host}:${ingestion.port}`;
+  const connectionString = `InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=${endpoint};LiveEndpoint=${endpoint}`;
+  new AppInsights().enable(true, connectionString, 'opal-test');
+  appInsightsSdk = (await import('applicationinsights')).default;
+  const proxy = await listen(http.createServer(app));
+
   const [, browserTraceId, browserSpanId, browserTraceFlags] = browserTraceparent.split('-');
-  const [upstreamVersion, upstreamTraceId, upstreamSpanId, upstreamTraceFlags] = upstreamTraceparent.split('-');
+  const legacyTraceId = '123456789abcdef0123456789abcdef0';
+  const cases = [
+    {
+      name: 'w3c',
+      headers: { traceparent: browserTraceparent, 'request-id': `|${legacyTraceId}.1.` },
+      traceId: browserTraceId,
+      parentId: browserSpanId,
+    },
+    {
+      name: 'unsampled-w3c',
+      headers: { traceparent: `${browserTraceparent.slice(0, -2)}00` },
+      traceId: browserTraceId,
+      parentId: browserSpanId,
+      traceFlags: '00',
+    },
+    { name: 'legacy', headers: { 'request-id': `|${legacyTraceId}.1.2.` }, traceId: legacyTraceId },
+    { name: 'generated', headers: {} },
+  ];
 
-  assert.equal(statusCode, 200);
-  assert.equal(upstreamVersion, '00');
-  assert.equal(upstreamTraceId, browserTraceId);
-  assert.notEqual(upstreamSpanId, browserSpanId);
-  assert.match(upstreamSpanId, /^[0-9a-f]{16}$/);
-  assert.equal(upstreamTraceFlags, browserTraceFlags);
+  for (const { name, headers, traceId, parentId, traceFlags = browserTraceFlags } of cases) {
+    await t.test(name, async () => {
+      const path = `${baseRoute}/${name}`;
+      const { status, body } = await request(proxy, path, headers);
+      assert.equal(status, 504);
+      assert.match(body.operation_id, /^(?!0{32}$)[0-9a-f]{32}$/);
+      if (traceId) assert.equal(body.operation_id, traceId);
+
+      assert.ok(upstreamHeaders.traceparent);
+      const [version, upstreamTraceId, spanId, flags] = upstreamHeaders.traceparent.split('-');
+      assert.equal(version, '00');
+      assert.equal(upstreamTraceId, body.operation_id);
+      assert.match(spanId, /^(?!0{16}$)[0-9a-f]{16}$/);
+      assert.notEqual(spanId, parentId);
+      assert.equal(flags, traceFlags);
+      assert.equal(upstreamHeaders['request-id'], `|${upstreamTraceId}.${spanId}.`);
+
+      await appInsightsSdk.defaultClient.flush();
+      const serverRequest = envelopes.find(
+        (item) => item.data.baseType === 'RequestData' && new URL(item.data.baseData.url).pathname === path,
+      );
+      const dependency = envelopes.find(
+        (item) => item.data.baseType === 'RemoteDependencyData' && item.data.baseData.id === spanId,
+      );
+      assert.ok(serverRequest);
+      assert.ok(dependency);
+      assert.equal(serverRequest.tags['ai.operation.id'], upstreamTraceId);
+      assert.equal(dependency.tags['ai.operation.id'], upstreamTraceId);
+      assert.equal(dependency.data.baseData.resultCode, '504');
+      assert.equal(dependency.data.baseData.success, false);
+      if (parentId) assert.equal(serverRequest.tags['ai.operation.parentId'], parentId);
+      assert.equal(dependency.tags['ai.operation.parentId'], serverRequest.data.baseData.id);
+      assert.equal(serverRequest.tags['ai.cloud.role'], 'opal-test');
+    });
+  }
 });

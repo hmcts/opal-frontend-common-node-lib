@@ -23,9 +23,11 @@ This is a shared Node.js library containing common middleware, configurations, a
 
 Ensure you have the following installed:
 
-- [Node.js](https://nodejs.org/) v18 or later
+- [Node.js](https://nodejs.org/) (see `engines.node` in [package.json](./package.json))
 - [Yarn](https://yarnpkg.com/) v4.x (Berry)
 - ESM-compatible consumer setup (`import` syntax). CommonJS `require()` is not supported.
+
+The Application Insights integration test uses the `openssl` command to generate a temporary certificate for local telemetry ingestion.
 
 ### Install Dependencies
 

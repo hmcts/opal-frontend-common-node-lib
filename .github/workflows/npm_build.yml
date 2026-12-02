@@ -139,6 +139,9 @@ jobs:
       - name: Install dependencies (Release)
         run: yarn install --frozen-lockfile
 
+      - name: Audit vulnerabilities (Release)
+        run: yarn audit:check
+
       - name: Build library (Release)
         run: yarn build
 
