@@ -47,65 +47,66 @@ export class AppInsights {
   constructor(private readonly sdk?: AppInsightsSdk) {}
 
   enable(enabled: boolean, connectionString: string | null, cloudRoleName: string | null): AppInsightConfig {
-    if (enabled && connectionString) {
-      const useDefaultSdk = this.sdk === undefined;
-      if (useDefaultSdk) {
-        // Keep the library's explicit SDK configuration, including fatal error handling.
-        process.env['APPLICATIONINSIGHTS_CONFIGURATION_CONTENT'] = '{}';
-      }
-      const sdk = this.sdk ?? loadTelemetryModule<typeof ApplicationInsights>('applicationinsights');
-      const configuration = sdk
-        .setup(connectionString)
-        .setDistributedTracingMode(sdk.DistributedTracingModes.AI_AND_W3C)
-        .setAutoCollectRequests(true)
-        .setAutoCollectPerformance(true, false)
-        .setAutoCollectExceptions(!useDefaultSdk)
-        .setAutoCollectDependencies(true)
-        .setAutoCollectConsole(true, false)
-        .setAutoCollectPreAggregatedMetrics(true)
-        .setSendLiveMetrics(true)
-        .setInternalLogging(false, true)
-        .enableWebInstrumentation(false);
+    const config = { enabled, connectionString, cloudRoleName };
+    if (!enabled || !connectionString) return config;
 
-      const azureConfiguration = configuration as AppInsightsConfiguration &
-        Partial<Pick<typeof ApplicationInsights.Configuration, 'setAzureMonitorOptions'>>;
-      if (azureConfiguration.setAzureMonitorOptions) {
-        const { resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
-        azureConfiguration.setAzureMonitorOptions({
-          tracesPerSecond: 0,
-          resource: cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : undefined,
-          spanProcessors: [traceFlagsProcessor],
-          // The shim uses this list when applying NO_DIAGNOSTIC_CHANNEL and NO_PATCH_MODULES.
-          instrumentationOptions: {
-            http: httpCorrelation,
-            azureSdk: { enabled: true },
-            mongoDb: { enabled: true },
-            mySql: { enabled: true },
-            postgreSql: { enabled: true },
-            redis: { enabled: true },
-            redis4: { enabled: true },
-          },
-        });
-      }
-      configuration.start();
+    const useDefaultSdk = this.sdk === undefined;
+    if (useDefaultSdk) {
+      // Keep the library's explicit SDK configuration, including fatal error handling.
+      process.env['APPLICATIONINSIGHTS_CONFIGURATION_CONTENT'] = '{}';
+    }
+    const sdk = this.sdk ?? loadTelemetryModule<typeof ApplicationInsights>('applicationinsights');
+    const configuration = sdk
+      .setup(connectionString)
+      .setDistributedTracingMode(sdk.DistributedTracingModes.AI_AND_W3C)
+      .setAutoCollectRequests(true)
+      .setAutoCollectPerformance(true, false)
+      .setAutoCollectExceptions(!useDefaultSdk)
+      .setAutoCollectDependencies(true)
+      .setAutoCollectConsole(true, false)
+      .setAutoCollectPreAggregatedMetrics(true)
+      .setSendLiveMetrics(true)
+      .setInternalLogging(false, true)
+      .enableWebInstrumentation(false);
 
-      if (useDefaultSdk) {
-        activateHttpInstrumentation();
-        if (!process.listeners('uncaughtExceptionMonitor').includes(observeFatalException)) {
-          // The v3 collector handles unhandled rejections, changing Node's default
-          // exit behavior. The monitor observes fatal errors without handling them.
-          process.on('uncaughtExceptionMonitor', observeFatalException);
-        }
-      }
-
-      if (cloudRoleName) {
-        sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
-      }
-      sdk.defaultClient.trackTrace({
-        message: 'App insights activated',
+    const azureConfiguration = configuration as AppInsightsConfiguration &
+      Partial<Pick<typeof ApplicationInsights.Configuration, 'setAzureMonitorOptions'>>;
+    if (azureConfiguration.setAzureMonitorOptions) {
+      const { resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
+      azureConfiguration.setAzureMonitorOptions({
+        tracesPerSecond: 0,
+        resource: cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : undefined,
+        spanProcessors: [traceFlagsProcessor],
+        // The shim uses this list when applying NO_DIAGNOSTIC_CHANNEL and NO_PATCH_MODULES.
+        instrumentationOptions: {
+          http: httpCorrelation,
+          azureSdk: { enabled: true },
+          mongoDb: { enabled: true },
+          mySql: { enabled: true },
+          postgreSql: { enabled: true },
+          redis: { enabled: true },
+          redis4: { enabled: true },
+        },
       });
     }
+    configuration.start();
 
-    return { enabled, connectionString, cloudRoleName };
+    if (useDefaultSdk) {
+      activateHttpInstrumentation();
+      if (!process.listeners('uncaughtExceptionMonitor').includes(observeFatalException)) {
+        // The v3 collector handles unhandled rejections, changing Node's default
+        // exit behavior. The monitor observes fatal errors without handling them.
+        process.on('uncaughtExceptionMonitor', observeFatalException);
+      }
+    }
+
+    if (cloudRoleName) {
+      sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
+    }
+    sdk.defaultClient.trackTrace({
+      message: 'App insights activated',
+    });
+
+    return config;
   }
 }

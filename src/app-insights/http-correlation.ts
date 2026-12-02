@@ -33,7 +33,7 @@ export const httpCorrelation = {
 
     // W3C requires a 16-digit parent ID. Keep it when one is present and derive
     // one for old hierarchical Request-Ids so their trace root can still be used.
-    const leaf = (legacyId[2] ?? '').split('.').filter(Boolean).at(-1);
+    const leaf = (legacyId[2] ?? '').split('.').findLast(Boolean);
     const parentId =
       leaf && HEX_SPAN_ID.test(leaf) ? leaf : createHash('sha256').update(requestId).digest('hex').slice(0, 16);
     request.headers['traceparent'] = `00-${legacyId[1].toLowerCase()}-${parentId.toLowerCase()}-01`;
