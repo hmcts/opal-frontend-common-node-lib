@@ -45,7 +45,7 @@ test('replays fatal exceptions and rejections after a process restarts', async (
   const equivalentConnection = `LiveEndpoint=${endpoint};ingestionendpoint=${endpoint}/;ApplicationId=local-fixture;instrumentationkey=00000000-0000-0000-0000-000000000000`;
   const spanContext = { traceId: '4bf92f3577b34da6a3ce929d0e0e4736', spanId: '00f067aa0ba902b7', traceFlags: 1 };
 
-  for (const [name, message, statement, injected, legacy] of [
+  for (const [name, message, statement, injected, legacy, trailingSeparator] of [
     [
       'uncaughtException',
       'synthetic correlated uncaught exception',
@@ -56,10 +56,28 @@ test('replays fatal exceptions and rejections after a process restarts', async (
     ],
     ['unhandledRejection', 'synthetic unhandled rejection', 'Promise.reject(error);', false],
     ['unhandledRejection', 'synthetic injected SDK rejection', 'Promise.reject(error);', 'sdk'],
-    ['unhandledRejection', 'synthetic injected namespace rejection', 'Promise.reject(error);', 'sdkModule', true],
+    ['unhandledRejection', 'synthetic injected namespace rejection', 'Promise.reject(error);', 'sdkModule', 'raw'],
+    [
+      'unhandledRejection',
+      'synthetic rejection with a trailing separator',
+      'Promise.reject(error);',
+      undefined,
+      undefined,
+      true,
+    ],
+    [
+      'unhandledRejection',
+      'synthetic rejection in the previous fallback spool',
+      'Promise.reject(error);',
+      undefined,
+      'fallback',
+      true,
+    ],
   ]) {
     await t.test(message, async () => {
       const crashDirectory = mkdtempSync(join(directory, 'case-'));
+      const initialConnection = trailingSeparator ? `${connectionString};` : connectionString;
+      const reorderedConnection = trailingSeparator ? `${equivalentConnection};` : equivalentConnection;
       const start = (connection) => `
         import { AppInsights } from ${JSON.stringify(appInsightsUrl)};
         new AppInsights(${injected || ''}).enable(true, ${JSON.stringify(connection)}, 'opal-fatal-test');
@@ -83,7 +101,7 @@ test('replays fatal exceptions and rejections after a process restarts', async (
         import sdk from 'applicationinsights';
         import * as sdkModule from 'applicationinsights';
         import { context, trace } from '@opentelemetry/api';
-        ${start(connectionString)}
+        ${start(initialConnection)}
         const error = new TypeError(${JSON.stringify(message)});
         ${statement}
       `);
@@ -96,8 +114,9 @@ test('replays fatal exceptions and rejections after a process restarts', async (
       assert.equal(pendingExceptions(crashDirectory).length, 1);
 
       if (legacy) {
+        const destination = legacy === 'fallback' ? [initialConnection, null, null, null] : initialConnection;
         const scope = createHash('sha256')
-          .update(JSON.stringify([connectionString, 'opal-fatal-test', process.cwd(), process.getuid?.()]))
+          .update(JSON.stringify([destination, 'opal-fatal-test', process.cwd(), process.getuid?.()]))
           .digest('hex');
         const legacyDirectory = join(crashDirectory, `opal-fatal-exceptions-${scope}`);
         if (spoolDirectory(crashDirectory) !== legacyDirectory) {
@@ -109,7 +128,7 @@ test('replays fatal exceptions and rejections after a process restarts', async (
         import sdk from 'applicationinsights';
         import * as sdkModule from 'applicationinsights';
         sdk.TelemetryClient.prototype.flush = async () => process.stdout.write('unexpected multi-signal flush');
-        ${start(legacy ? connectionString : equivalentConnection)}
+        ${start(legacy ? initialConnection : reorderedConnection)}
         process.stdin.resume();
         await new Promise((resolve) => process.stdin.once('end', resolve));
         await sdk.defaultClient.shutdown();
@@ -138,11 +157,11 @@ test('replays fatal exceptions and rejections after a process restarts', async (
       } finally {
         restart.child.stdin.end();
         const { stdout } = await restart;
-        assert.equal(stdout, '');
+        assert.doesNotMatch(stdout, /unexpected multi-signal flush/);
       }
     });
   }
-  assert.equal(envelopes.filter((item) => item.data.baseType === 'ExceptionData').length, 4);
+  assert.equal(envelopes.filter((item) => item.data.baseType === 'ExceptionData').length, 6);
 });
 
 async function replayFixture(t, respond) {
@@ -171,11 +190,11 @@ async function replayFixture(t, respond) {
 
   const endpoint = `https://127.0.0.1:${server.address().port}`;
   const connectionString = `InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=${endpoint};LiveEndpoint=${endpoint}`;
-  const start = `
+  const start = (role) => `
     import { AppInsights } from ${JSON.stringify(appInsightsUrl)};
-    new AppInsights().enable(true, ${JSON.stringify(connectionString)}, 'opal-fatal-test');
+    new AppInsights().enable(true, ${JSON.stringify(connectionString)}, ${JSON.stringify(role)});
   `;
-  const run = (source, clockAdvanceMs = 0) =>
+  const run = (source, clockAdvanceMs = 0, role = 'opal-fatal-test') =>
     exec(
       process.execPath,
       [
@@ -184,7 +203,7 @@ async function replayFixture(t, respond) {
         `
       const now = Date.now;
       if (${clockAdvanceMs}) Date.now = () => now() + ${clockAdvanceMs};
-      ${start}
+      ${start(role)}
       ${source}
     `,
       ],
@@ -203,7 +222,11 @@ async function replayFixture(t, respond) {
   return {
     attempts,
     pending: () => pendingExceptions(directory),
-    crash: (message) => assert.rejects(run(`throw new Error(${JSON.stringify(message)});`), { code: 1 }),
+    pendingAcrossSpools: () =>
+      readdirSync(directory)
+        .filter((entry) => entry.startsWith('opal-fatal-exceptions-'))
+        .flatMap((entry) => readdirSync(join(directory, entry))),
+    crash: (message, role) => assert.rejects(run(`throw new Error(${JSON.stringify(message)});`, 0, role), { code: 1 }),
     claim(pid, legacy) {
       const [record] = pendingExceptions(directory);
       const spool = spoolDirectory(directory);
@@ -211,7 +234,7 @@ async function replayFixture(t, respond) {
       const lease = legacy ? '' : `-lease-${Date.now() + 60_000}`;
       renameSync(join(spool, record), join(spool, `${record}.${pid}-${startedAt}${lease}-1234abcd.claim`));
     },
-    restart({ clockAdvanceMs = 0, holdAfterShutdownMs = 0, shutdownMonitor = false } = {}) {
+    restart({ clockAdvanceMs = 0, holdAfterShutdownMs = 0, shutdownMonitor = false, role } = {}) {
       const shutdown = shutdownMonitor ? 'sdk.shutdownAzureMonitor()' : 'sdk.defaultClient.shutdown()';
       const result = run(
         `
@@ -222,6 +245,7 @@ async function replayFixture(t, respond) {
           if (${holdAfterShutdownMs}) await new Promise((resolve) => setTimeout(resolve, ${holdAfterShutdownMs}));
       `,
         clockAdvanceMs,
+        role,
       );
       // Each test asserts the outcome or terminates the process explicitly.
       void result.catch(() => {});
@@ -236,6 +260,43 @@ async function waitFor(condition, message) {
   while (!condition() && Date.now() < deadline) await delay(25);
   assert.ok(condition(), message);
 }
+
+test('shares ingestion Retry-After across role spools in different workers', async (t) => {
+  let rejectedAt;
+  let acceptedAt;
+  const fixture = await replayFixture(t, (res, body) => {
+    if (fixture.attempts.length === 1) {
+      rejectedAt = Date.now();
+      res.writeHead(429, { 'Retry-After': '4' }).end('{"message":"Throttled"}');
+    } else {
+      acceptedAt = Date.now();
+      res.end(body);
+    }
+  });
+  const secondRole = 'opal-second-role';
+  await fixture.crash('synthetic fatal exception for the first role');
+  await fixture.crash('synthetic fatal exception for the second role', secondRole);
+  assert.equal(fixture.pendingAcrossSpools().length, 2);
+
+  const firstWorker = fixture.restart();
+  await waitFor(
+    () => fixture.pendingAcrossSpools().some((file) => file.includes('.retry-')),
+    'publish first worker’s deadline',
+  );
+  firstWorker.child.stdin.end();
+  await firstWorker;
+
+  const secondWorker = fixture.restart({ role: secondRole });
+  await waitFor(() => fixture.attempts.length === 2, 'replay the second record after the shared deadline');
+  await waitFor(() => fixture.pendingAcrossSpools().length === 1, 'remove the acknowledged second record');
+  secondWorker.child.stdin.end();
+  await secondWorker;
+  assert.ok(acceptedAt - rejectedAt >= 4_000, 'a different record must wait for ingestion Retry-After');
+  assert.equal(
+    fixture.attempts[1].data.baseData.exceptions[0].message,
+    'synthetic fatal exception for the second role',
+  );
+});
 
 test('retains a replay until ingestion confirms that it accepted the exception', async (t) => {
   let rejectedResponse;

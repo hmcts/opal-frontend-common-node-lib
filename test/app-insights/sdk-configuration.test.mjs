@@ -45,7 +45,7 @@ async function localTelemetry(t, sharedCertificate) {
     connection,
     envelopes,
     traces,
-    run(script, options = {}, { sdk = 'sdk', warm = false } = {}) {
+    run(script, options = {}, { sdk = 'sdk', warm = false, beforeEnable = '' } = {}) {
       const source = `
         import assert from 'node:assert/strict';
         import { once } from 'node:events';
@@ -60,7 +60,8 @@ async function localTelemetry(t, sharedCertificate) {
           sdk.dispose();
           await previousClient.shutdown();
         }
-        new AppInsights(${sdk}).enable(true, ${JSON.stringify(connection)}, 'opal-sdk-config-test');
+        ${beforeEnable}
+        const enabledConfig = new AppInsights(${sdk}).enable(true, ${JSON.stringify(connection)}, 'opal-sdk-config-test');
         assert.equal(process.env.${inlineConfiguration}, previousJson);
         ${script}
       `;
@@ -153,6 +154,77 @@ test('preserves fatal rejection behavior with injected JSON exception collection
   }
 });
 
+test('reports an already-running injected SDK without taking over caller telemetry', async (t) => {
+  const fixture = await localTelemetry(t);
+  const options = { [inlineConfiguration]: JSON.stringify({ enableAutoCollectExceptions: true }) };
+  const { stderr } = await fixture.run(
+    `
+      assert.equal(enabledConfig.enabled, false);
+      assert.equal(sdk.defaultClient, client);
+      assert.equal(client.config.enableAutoCollectExceptions, true);
+      assert.equal(client.config.azureMonitorOpenTelemetryOptions, azureOptions);
+      assert.deepEqual(process.listeners('unhandledRejection'), rejectionHandlers);
+      assert.deepEqual(process.listeners('uncaughtExceptionMonitor'), crashMonitors);
+      assert.equal(http.request, callerRequest);
+      client.trackTrace({ message: 'caller telemetry after the declined enable' });
+      await client.flush();
+      await client.shutdown();
+    `,
+    options,
+    {
+      beforeEnable: `
+        sdk.setup(${JSON.stringify(fixture.connection)}).start();
+        const client = sdk.defaultClient;
+        const azureOptions = client.config.azureMonitorOpenTelemetryOptions;
+        const rejectionHandlers = process.listeners('unhandledRejection');
+        const crashMonitors = process.listeners('uncaughtExceptionMonitor');
+        const callerRequest = http.request;
+      `,
+    },
+  );
+  assert.match(stderr, /Application Insights v3 is already initialized/);
+  assert.ok(
+    fixture.envelopes.some((item) => item.data?.baseData?.message === 'caller telemetry after the declined enable'),
+  );
+  assert.ok(!fixture.envelopes.some((item) => item.data?.baseData?.message === 'App insights activated'));
+});
+
+test('reports unsupported v3 SDK adapters without starting telemetry', async (t) => {
+  const fixture = await localTelemetry(t);
+  for (const [label, facade] of [
+    ['delegated client', false],
+    ['legacy-shaped client facade', true],
+  ]) {
+    await t.test(label, async () => {
+      const { stderr } = await fixture.run(
+        `
+          assert.equal(enabledConfig.enabled, false);
+          assert.equal(sdk.defaultClient._isInitialized, false);
+          assert.deepEqual(process.listeners('uncaughtExceptionMonitor'), crashMonitors);
+        `,
+        {},
+        {
+          sdk: 'adapter',
+          beforeEnable: `
+            const crashMonitors = process.listeners('uncaughtExceptionMonitor');
+            const adapter = {
+              setup: (connection) => sdk.setup(connection),
+              get defaultClient() {
+                const client = sdk.defaultClient;
+                if (!${facade} || !client) return client;
+                return { context: client.context, trackTrace: client.trackTrace.bind(client) };
+              },
+              DistributedTracingModes: sdk.DistributedTracingModes,
+            };
+          `,
+        },
+      );
+      assert.match(stderr, /Unable to verify the Application Insights v3 SDK/);
+      assert.deepEqual(fixture.envelopes, []);
+    });
+  }
+});
+
 test('replays fatal telemetry only to the injected JSON ingestion destination', async (t) => {
   const programmatic = await localTelemetry(t);
   const configured = await localTelemetry(t, programmatic.certificate);
@@ -188,6 +260,33 @@ test('replays fatal telemetry only to the injected JSON ingestion destination', 
       );
     });
   }
+});
+
+test('matches equivalent exporter routes without replaying to a different path on the same host', async (t) => {
+  const fixture = await localTelemetry(t);
+  const withEndpoint = (path) => ({
+    [inlineConfiguration]: JSON.stringify({ azureMonitorExporterOptions: { endpoint: `${fixture.endpoint}${path}` } }),
+  });
+  const message = 'synthetic route-test crash';
+  await assert.rejects(fixture.run(`throw new Error('${message}');`, withEndpoint('/custom/v2.1/')), { code: 1 });
+
+  const restart = (path) =>
+    fixture.run(
+      `
+      await sdk.defaultClient.flush();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await sdk.defaultClient.shutdown();
+    `,
+      withEndpoint(path),
+    );
+  const receivedCrash = () =>
+    fixture.envelopes.some((item) => item.data?.baseData?.exceptions?.[0]?.message === message);
+  await restart('/other/v2.1');
+  assert.equal(receivedCrash(), false);
+  await restart('/custom/v2.1#fragment');
+  assert.equal(receivedCrash(), false);
+  await restart('/custom//v2.1');
+  assert.equal(receivedCrash(), true);
 });
 
 test('uses the SDK’s loaded JSON destination for regular and fatal telemetry after restarting the same SDK', async (t) => {
@@ -247,7 +346,10 @@ test('skips telemetry startup, crash persistence, and replay when the OpenTeleme
   assert.equal(files.length, 1);
   const options = { OTEL_SDK_DISABLED: ' TrUe ' };
 
-  await fixture.run('await new Promise((resolve) => setTimeout(resolve, 500));', options);
+  await fixture.run(
+    'assert.equal(enabledConfig.enabled, false); await new Promise((resolve) => setTimeout(resolve, 500));',
+    options,
+  );
   await assert.rejects(fixture.run(rejection, options, { sdk: '' }), { code: 1 });
   assert.deepEqual(readdirSync(spool), files, 'disabled processes must leave the existing spool intact');
   assert.equal(

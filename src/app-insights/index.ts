@@ -49,7 +49,10 @@ type AppInsightsSdk = {
 type AzureConfiguration = AppInsightsConfiguration &
   Partial<Pick<typeof ApplicationInsights.Configuration, 'setAzureMonitorOptions'>>;
 type AzureClient = ApplicationInsights.TelemetryClient;
+type AzureClientStartup = { _isInitialized?: unknown; _logApi?: unknown };
 const fatalReplayStops = new WeakMap<AzureClient, () => Promise<void>>();
+const unsupportedSdk =
+  'Unable to verify the Application Insights v3 SDK. Pass the applicationinsights module directly to AppInsights.';
 
 function resolveSdk(supplied?: AppInsightsSdk): AppInsightsSdk {
   if (!supplied) return loadTelemetryModule<typeof ApplicationInsights>('applicationinsights');
@@ -58,16 +61,40 @@ function resolveSdk(supplied?: AppInsightsSdk): AppInsightsSdk {
   return commonJsSdk?.setup === supplied.setup ? commonJsSdk : supplied;
 }
 
-function getAzureClient(sdk: AppInsightsSdk, configuration: AzureConfiguration): AzureClient | undefined {
+function getAzureClient(sdk: AppInsightsSdk): AzureClient | undefined {
   const client = sdk.defaultClient as Partial<AzureClient> | undefined;
-  if (
-    typeof configuration.setAzureMonitorOptions === 'function' &&
-    typeof client?.config?.parseConfig === 'function' &&
-    typeof client.shutdown === 'function'
-  ) {
+  if (typeof client?.config?.parseConfig === 'function' && typeof client.shutdown === 'function') {
     return client as AzureClient;
   }
   return undefined;
+}
+
+function declineStartup(message: string): false {
+  process.emitWarning(message, { code: 'OPAL_APPLICATION_INSIGHTS' });
+  return false;
+}
+
+function getAzureClientStartup(client: AzureClient): AzureClientStartup {
+  // v3 sets its initialization flag before installing the SDK and never resets it on shutdown.
+  return client as unknown as AzureClientStartup;
+}
+
+function canInitializeAzureClient(client: AzureClient | undefined): boolean {
+  if (!client) return true;
+  const { _isInitialized } = getAzureClientStartup(client);
+  if (_isInitialized === false) return true;
+  if (_isInitialized === true) {
+    return declineStartup(
+      'Application Insights v3 is already initialized. Dispose it before calling AppInsights.enable().',
+    );
+  }
+  return declineStartup(unsupportedSdk);
+}
+
+function didInitializeAzureClient(sdk: AppInsightsSdk, client: AzureClient): boolean {
+  const { _isInitialized, _logApi } = getAzureClientStartup(client);
+  // The v3 shim marks initialization attempted before it creates its logger.
+  return sdk.defaultClient === client && _isInitialized === true && Boolean(_logApi);
 }
 
 function startAzureTelemetry(
@@ -95,13 +122,53 @@ function startAzureTelemetry(
   if (stop) fatalReplayStops.set(client, stop);
 }
 
+function configureAzureMonitoring(
+  configuration: AzureConfiguration,
+  client: AzureClient | undefined,
+  cloudRoleName: string | null,
+  monitor: MonitorConfiguration | undefined,
+): boolean {
+  const { setAzureMonitorOptions } = configuration;
+  const canConfigure = typeof setAzureMonitorOptions === 'function';
+  if (!canConfigure && !client) return true;
+  if (!canConfigure || !client) return declineStartup(unsupportedSdk);
+
+  const http = monitor?.instrumentationOptions?.http;
+  const { resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
+  setAzureMonitorOptions.call(configuration, {
+    tracesPerSecond: 0,
+    resource: cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : undefined,
+    spanProcessors: [
+      {
+        ...traceFlagsProcessor,
+        async shutdown() {
+          await fatalReplayStops.get(client)?.();
+        },
+      },
+    ],
+    // The shim uses this list when applying NO_DIAGNOSTIC_CHANNEL and NO_PATCH_MODULES.
+    instrumentationOptions: {
+      http: { ...http, ...httpCorrelation, enabled: http === undefined ? httpCorrelation.enabled : !!http?.enabled },
+      azureSdk: { enabled: true },
+      mongoDb: { enabled: true },
+      mySql: { enabled: true },
+      postgreSql: { enabled: true },
+      redis: { enabled: true },
+      redis4: { enabled: true },
+    },
+  });
+  return true;
+}
+
 function startSdk(sdk: AppInsightsSdk, connectionString: string, cloudRoleName: string | null): boolean {
+  if (!canInitializeAzureClient(getAzureClient(sdk))) return false;
   const setup = sdk.setup(connectionString) as AzureConfiguration;
-  const client = getAzureClient(sdk, setup);
+  const client = getAzureClient(sdk);
+  if (!canInitializeAzureClient(client)) return false;
+  if (typeof setup.setAzureMonitorOptions === 'function' && !client) return declineStartup(unsupportedSdk);
   const vendorConfiguration = client ? getVendorConfiguration(sdk) : undefined;
   // Starting v3 without its safeguards could expose query data or alter fatal exit behavior.
-  if (client && !vendorConfiguration) return false;
-  const http = vendorConfiguration?.monitor.instrumentationOptions?.http;
+  if (client && !vendorConfiguration) return declineStartup(unsupportedSdk);
   const configuration = setup
     .setDistributedTracingMode(sdk.DistributedTracingModes.AI_AND_W3C)
     .setAutoCollectRequests(true)
@@ -114,34 +181,15 @@ function startSdk(sdk: AppInsightsSdk, connectionString: string, cloudRoleName: 
     .setInternalLogging(false, true)
     .enableWebInstrumentation(false) as AzureConfiguration;
 
-  if (configuration.setAzureMonitorOptions) {
-    const { resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
-    configuration.setAzureMonitorOptions({
-      tracesPerSecond: 0,
-      resource: cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : undefined,
-      spanProcessors: [
-        {
-          ...traceFlagsProcessor,
-          async shutdown() {
-            if (client) await fatalReplayStops.get(client)?.();
-          },
-        },
-      ],
-      // The shim uses this list when applying NO_DIAGNOSTIC_CHANNEL and NO_PATCH_MODULES.
-      instrumentationOptions: {
-        http: { ...http, ...httpCorrelation, enabled: http === undefined ? httpCorrelation.enabled : !!http?.enabled },
-        azureSdk: { enabled: true },
-        mongoDb: { enabled: true },
-        mySql: { enabled: true },
-        postgreSql: { enabled: true },
-        redis: { enabled: true },
-        redis4: { enabled: true },
-      },
-    });
-  }
+  if (!configureAzureMonitoring(configuration, client, cloudRoleName, vendorConfiguration?.monitor)) return false;
   const applicationLogLevel = getApplicationLogLevel();
   try {
-    if (!withSafeVendorConfiguration(vendorConfiguration, () => configuration.start())) return false;
+    if (!withSafeVendorConfiguration(vendorConfiguration, () => configuration.start())) {
+      return declineStartup('Unable to install Application Insights v3 startup safeguards.');
+    }
+    if (client && !didInitializeAzureClient(sdk, client)) {
+      return declineStartup('Application Insights v3 did not complete initialization.');
+    }
 
     if (cloudRoleName) {
       sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
@@ -162,8 +210,8 @@ export class AppInsights {
 
   enable(enabled: boolean, connectionString: string | null, cloudRoleName: string | null): AppInsightConfig {
     const config = { enabled, connectionString, cloudRoleName };
-    if (!enabled || !connectionString || process.env['OTEL_SDK_DISABLED']?.trim().toLowerCase() === 'true')
-      return config;
+    if (!enabled || !connectionString) return config;
+    if (process.env['OTEL_SDK_DISABLED']?.trim().toLowerCase() === 'true') return { ...config, enabled: false };
 
     const start = () => startSdk(resolveSdk(this.sdk), connectionString, cloudRoleName);
     const started = this.sdk ? start() : withDefaultConfigurationContent(start);

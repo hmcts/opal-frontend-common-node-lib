@@ -177,6 +177,8 @@ import {
 
 Refer to the `exports` block in `package.json` for the full list of available modules.
 
+To inject Application Insights v3, pass the `applicationinsights` module directly to `new AppInsights(sdk)` before starting it. `AppInsights.enable()` installs its safeguards during SDK initialization. For an already initialized SDK or an unsupported adapter, it emits a warning and returns `enabled: false`. To reuse a previously started SDK, await `sdk.defaultClient.shutdown()` and call `sdk.dispose()` before passing the module to `AppInsights`.
+
 ## Dynatrace SSR helper
 
 `@hmcts/opal-frontend-common-node/dynatrace` exports `addDynatraceScript(document, { enabled, scriptUrl })` and `getDynatraceScriptUrl(configuration)`. Applications opt in explicitly. The helper accepts a complete HTTPS `.js` URL on a `dynatrace.com` subdomain, escapes it for HTML, and inserts an asynchronous script at the start of `<head>` with `crossorigin="anonymous"`. Disabled, missing, or invalid configuration returns the original document. It does not enable or disable monitoring; applications can add that control separately when needed.
