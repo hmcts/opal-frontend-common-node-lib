@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,7 +21,7 @@ async function localTelemetry(t, sharedCertificate) {
   const certificate = sharedCertificate ?? createLocalCertificate(directory);
   const envelopes = [];
   const traces = [];
-  const ingestion = receiveTelemetry(envelopes);
+  const batches = [];
   const server = createServer(certificate, async (req, res) => {
     if (req.url === '/v1/traces') {
       const chunks = [];
@@ -30,7 +31,10 @@ async function localTelemetry(t, sharedCertificate) {
       res.end('{}');
       return;
     }
-    await ingestion(req, res);
+    const items = [];
+    await receiveTelemetry(items)(req, res);
+    envelopes.push(...items);
+    batches.push({ path: req.url, items });
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -45,6 +49,7 @@ async function localTelemetry(t, sharedCertificate) {
     connection,
     envelopes,
     traces,
+    batches,
     run(script, options = {}, { sdk = 'sdk', warm = false, beforeEnable = '' } = {}) {
       const source = `
         import assert from 'node:assert/strict';
@@ -199,7 +204,9 @@ test('reports unsupported v3 SDK adapters without starting telemetry', async (t)
       const { stderr } = await fixture.run(
         `
           assert.equal(enabledConfig.enabled, false);
-          assert.equal(sdk.defaultClient._isInitialized, false);
+          assert.equal(setupCalls, 0);
+          assert.equal(clientReads, 0);
+          assert.equal(sdk.defaultClient, initialClient);
           assert.deepEqual(process.listeners('uncaughtExceptionMonitor'), crashMonitors);
         `,
         {},
@@ -207,9 +214,16 @@ test('reports unsupported v3 SDK adapters without starting telemetry', async (t)
           sdk: 'adapter',
           beforeEnable: `
             const crashMonitors = process.listeners('uncaughtExceptionMonitor');
+            const initialClient = sdk.defaultClient;
+            let setupCalls = 0;
+            let clientReads = 0;
             const adapter = {
-              setup: (connection) => sdk.setup(connection),
+              setup(connection) {
+                setupCalls++;
+                return sdk.setup(connection);
+              },
               get defaultClient() {
+                clientReads++;
                 const client = sdk.defaultClient;
                 if (!${facade} || !client) return client;
                 return { context: client.context, trackTrace: client.trackTrace.bind(client) };
@@ -223,6 +237,73 @@ test('reports unsupported v3 SDK adapters without starting telemetry', async (t)
       assert.deepEqual(fixture.envelopes, []);
     });
   }
+});
+
+test('rejects an opaque legacy-shaped v3 adapter before it can change Node fatal behavior', async (t) => {
+  const fixture = await localTelemetry(t);
+  await assert.rejects(
+    fixture.run(
+      `
+        assert.equal(enabledConfig.enabled, false);
+        assert.equal(setupCalls, 0);
+        assert.equal(clientReads, 0);
+        assert.equal(sdk.defaultClient, initialClient);
+        assert.deepEqual(process.listeners('unhandledRejection'), rejectionHandlers);
+        assert.deepEqual(process.listeners('uncaughtExceptionMonitor'), crashMonitors);
+        assert.equal(http.request, nativeRequest);
+        Promise.reject(new Error('synthetic rejection after adapter was declined'));
+      `,
+      {
+        [inlineConfiguration]: JSON.stringify({
+          enableAutoCollectExceptions: true,
+          instrumentationOptions: { http: { enabled: true } },
+          otlpTraceExporterConfig: { enabled: true, url: `${fixture.endpoint}/v1/traces` },
+        }),
+      },
+      {
+        sdk: 'adapter',
+        beforeEnable: `
+          const rejectionHandlers = process.listeners('unhandledRejection');
+          const crashMonitors = process.listeners('uncaughtExceptionMonitor');
+          const initialClient = sdk.defaultClient;
+          let setupCalls = 0;
+          let clientReads = 0;
+          const legacyMethods = [
+            'setDistributedTracingMode', 'setAutoCollectRequests', 'setAutoCollectPerformance',
+            'setAutoCollectExceptions', 'setAutoCollectDependencies', 'setAutoCollectConsole',
+            'setAutoCollectPreAggregatedMetrics', 'setSendLiveMetrics', 'setInternalLogging',
+            'enableWebInstrumentation',
+          ];
+          const adapter = {
+            setup(connection) {
+              setupCalls++;
+              const nativeConfiguration = sdk.setup(connection);
+              const legacy = { start: () => nativeConfiguration.start() };
+              for (const name of legacyMethods) {
+                legacy[name] = (...args) => {
+                  nativeConfiguration[name](...args);
+                  return legacy;
+                };
+              }
+              return legacy;
+            },
+            get defaultClient() {
+              clientReads++;
+              const client = sdk.defaultClient;
+              return client && { context: client.context, trackTrace: client.trackTrace.bind(client) };
+            },
+            DistributedTracingModes: sdk.DistributedTracingModes,
+          };
+        `,
+      },
+    ),
+    (error) =>
+      error.code === 1 &&
+      /Unable to verify the Application Insights v3 SDK/.test(error.stderr) &&
+      /Error: synthetic rejection after adapter was declined/.test(error.stderr),
+  );
+  assert.deepEqual(fixture.envelopes, []);
+  assert.deepEqual(fixture.traces, []);
 });
 
 test('replays fatal telemetry only to the injected JSON ingestion destination', async (t) => {
@@ -262,13 +343,16 @@ test('replays fatal telemetry only to the injected JSON ingestion destination', 
   }
 });
 
-test('matches equivalent exporter routes without replaying to a different path on the same host', async (t) => {
+test('matches the wire ingestion path and retains records with an ambiguous earlier spool key', async (t) => {
   const fixture = await localTelemetry(t);
   const withEndpoint = (path) => ({
     [inlineConfiguration]: JSON.stringify({ azureMonitorExporterOptions: { endpoint: `${fixture.endpoint}${path}` } }),
   });
+  const exactPath = '/collector/a//b';
+  const otherPath = '/collector/a/b';
   const message = 'synthetic route-test crash';
-  await assert.rejects(fixture.run(`throw new Error('${message}');`, withEndpoint('/custom/v2.1/')), { code: 1 });
+  const crash = () =>
+    assert.rejects(fixture.run(`throw new Error('${message}');`, withEndpoint(`${exactPath}/`)), { code: 1 });
 
   const restart = (path) =>
     fixture.run(
@@ -279,14 +363,44 @@ test('matches equivalent exporter routes without replaying to a different path o
     `,
       withEndpoint(path),
     );
-  const receivedCrash = () =>
-    fixture.envelopes.some((item) => item.data?.baseData?.exceptions?.[0]?.message === message);
-  await restart('/other/v2.1');
-  assert.equal(receivedCrash(), false);
-  await restart('/custom/v2.1#fragment');
-  assert.equal(receivedCrash(), false);
-  await restart('/custom//v2.1');
-  assert.equal(receivedCrash(), true);
+  const crashPaths = () =>
+    fixture.batches
+      .filter(({ items }) => items.some((item) => item.data?.baseData?.exceptions?.[0]?.message === message))
+      .map(({ path }) => path);
+
+  await crash();
+  await restart(otherPath);
+  assert.ok(
+    fixture.batches.some(({ path }) => path === `${otherPath}/track`),
+    'the other path must accept telemetry',
+  );
+  assert.deepEqual(crashPaths(), [], 'the crash belongs to the path with an internal double slash');
+  await restart(exactPath);
+  assert.deepEqual(crashPaths(), [`${exactPath}/track`]);
+
+  await crash();
+  const scope = createHash('sha256')
+    .update(
+      JSON.stringify([
+        ['00000000-0000-0000-0000-000000000000', `${fixture.endpoint}${otherPath}`],
+        'opal-sdk-config-test',
+        process.cwd(),
+        process.getuid?.(),
+      ]),
+    )
+    .digest('hex');
+  const oldSpool = join(fixture.directory, `opal-fatal-exceptions-${scope}`);
+  const pendingSpool = readdirSync(fixture.directory)
+    .filter((name) => name.startsWith('opal-fatal-exceptions-'))
+    .map((name) => join(fixture.directory, name))
+    .find((path) => readdirSync(path).length > 0);
+  assert.ok(pendingSpool);
+  if (pendingSpool !== oldSpool) renameSync(pendingSpool, oldSpool);
+
+  await restart(otherPath);
+  await restart(exactPath);
+  assert.deepEqual(crashPaths(), [`${exactPath}/track`], 'the old key cannot identify which path recorded the crash');
+  assert.equal(readdirSync(oldSpool).length, 1);
 });
 
 test('uses the SDK’s loaded JSON destination for regular and fatal telemetry after restarting the same SDK', async (t) => {

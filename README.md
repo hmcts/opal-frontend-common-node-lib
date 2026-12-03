@@ -177,7 +177,7 @@ import {
 
 Refer to the `exports` block in `package.json` for the full list of available modules.
 
-To inject Application Insights v3, pass the `applicationinsights` module directly to `new AppInsights(sdk)` before starting it. `AppInsights.enable()` installs its safeguards during SDK initialization. For an already initialized SDK or an unsupported adapter, it emits a warning and returns `enabled: false`. To reuse a previously started SDK, await `sdk.defaultClient.shutdown()` and call `sdk.dispose()` before passing the module to `AppInsights`.
+To inject Application Insights, pass the `applicationinsights` v3 module directly to `new AppInsights(sdk)` before starting it. `AppInsights.enable()` verifies the SDK before setup so it can install its safeguards during initialization. It emits a warning and returns `enabled: false` for adapters, SDKs without the v3 safeguards, and already initialized SDKs. To reuse a previously started SDK, await `sdk.defaultClient.shutdown()` and call `sdk.dispose()` before passing the module to `AppInsights`.
 
 ## Dynatrace SSR helper
 

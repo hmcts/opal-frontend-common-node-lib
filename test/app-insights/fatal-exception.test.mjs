@@ -56,7 +56,8 @@ test('replays fatal exceptions and rejections after a process restarts', async (
     ],
     ['unhandledRejection', 'synthetic unhandled rejection', 'Promise.reject(error);', false],
     ['unhandledRejection', 'synthetic injected SDK rejection', 'Promise.reject(error);', 'sdk'],
-    ['unhandledRejection', 'synthetic injected namespace rejection', 'Promise.reject(error);', 'sdkModule', 'raw'],
+    ['unhandledRejection', 'synthetic injected namespace rejection', 'Promise.reject(error);', 'sdkModule'],
+    ['unhandledRejection', 'synthetic rejection in the previous raw spool', 'Promise.reject(error);', undefined, 'raw'],
     [
       'unhandledRejection',
       'synthetic rejection with a trailing separator',
@@ -113,12 +114,13 @@ test('replays fatal exceptions and rejections after a process restarts', async (
       const crashWindowEnd = Date.now();
       assert.equal(pendingExceptions(crashDirectory).length, 1);
 
+      let legacyDirectory;
       if (legacy) {
         const destination = legacy === 'fallback' ? [initialConnection, null, null, null] : initialConnection;
         const scope = createHash('sha256')
           .update(JSON.stringify([destination, 'opal-fatal-test', process.cwd(), process.getuid?.()]))
           .digest('hex');
-        const legacyDirectory = join(crashDirectory, `opal-fatal-exceptions-${scope}`);
+        legacyDirectory = join(crashDirectory, `opal-fatal-exceptions-${scope}`);
         if (spoolDirectory(crashDirectory) !== legacyDirectory) {
           renameSync(spoolDirectory(crashDirectory), legacyDirectory);
         }
@@ -129,19 +131,31 @@ test('replays fatal exceptions and rejections after a process restarts', async (
         import * as sdkModule from 'applicationinsights';
         sdk.TelemetryClient.prototype.flush = async () => process.stdout.write('unexpected multi-signal flush');
         ${start(legacy ? initialConnection : reorderedConnection)}
-        process.stdin.resume();
-        await new Promise((resolve) => process.stdin.once('end', resolve));
+        ${
+          legacy
+            ? 'await new Promise((resolve) => setTimeout(resolve, 600));'
+            : `
+          process.stdin.resume();
+          await new Promise((resolve) => process.stdin.once('end', resolve));
+        `
+        }
         await sdk.defaultClient.shutdown();
       `);
       const findException = () =>
         envelopes.find(
           (item) => item.data.baseType === 'ExceptionData' && item.data.baseData.exceptions[0].message === message,
         );
+      if (legacyDirectory) {
+        await restart;
+        assert.equal(findException(), undefined);
+        assert.equal(readdirSync(legacyDirectory).length, 1);
+        return;
+      }
       try {
         const deadline = Date.now() + 5_000;
         while (!findException() && Date.now() < deadline) await delay(25);
         const envelope = findException();
-        assert.ok(envelope, legacy ? 'the prior spool must be replayed' : 'equivalent settings must replay the crash');
+        assert.ok(envelope, 'equivalent settings must replay the crash');
         assert.equal(envelope.data.baseData.exceptions[0].typeName, 'TypeError');
         assert.equal(envelope.tags['ai.cloud.role'], 'opal-fatal-test');
         assert.equal(envelope.data.baseData.properties.fatalExceptionOrigin, name);
@@ -161,7 +175,7 @@ test('replays fatal exceptions and rejections after a process restarts', async (
       }
     });
   }
-  assert.equal(envelopes.filter((item) => item.data.baseType === 'ExceptionData').length, 6);
+  assert.equal(envelopes.filter((item) => item.data.baseType === 'ExceptionData').length, 5);
 });
 
 async function replayFixture(t, respond) {

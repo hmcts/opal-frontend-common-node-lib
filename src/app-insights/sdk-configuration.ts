@@ -41,14 +41,7 @@ export function getVendorConfiguration(sdk: object): VendorConfiguration | undef
   }
 }
 
-export function withSafeVendorConfiguration(
-  configuration: VendorConfiguration | undefined,
-  start: () => void,
-): boolean {
-  if (!configuration) {
-    start();
-    return true;
-  }
+export function withSafeVendorConfiguration(configuration: VendorConfiguration, start: () => void): boolean {
   const { exceptions, monitor } = configuration;
   const nativeExceptions = exceptions.enableAutoCollectExceptions;
   const instrumentation = monitor.instrumentationOptions;

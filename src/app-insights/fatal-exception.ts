@@ -7,7 +7,7 @@ import type * as AzureExporter from '@azure/monitor-opentelemetry-exporter';
 import type * as OpenTelemetry from '@opentelemetry/api';
 import type * as Core from '@opentelemetry/core';
 import type * as Resources from '@opentelemetry/resources';
-import { loadTelemetryModule } from './runtime.js';
+import { getTelemetryRequire, loadTelemetryModule } from './runtime.js';
 
 type ExporterOptions = AzureExporter.AzureMonitorExporterOptions;
 
@@ -34,78 +34,35 @@ const claimName = /^(.+\.json)\.([1-9]\d*)-(\d+)-(?:lease-(\d+)-)?[0-9a-f-]+\.cl
 const processStartedAt = Math.floor(performance.timeOrigin);
 type ReplayOutcome = { acknowledged: boolean; retryAt: number };
 type DestinationBackoff = { read(): Promise<number>; publish(retryAt: number): Promise<void> };
-type Destination = { identity: readonly unknown[]; previousIdentity?: readonly unknown[] };
 let activeDirectory: string | undefined;
 let stopActiveTracking: (() => Promise<void>) | undefined;
 
-function rawDestination(connectionString: string, { endpoint, host, apiVersion }: ExporterOptions): readonly unknown[] {
-  return [connectionString, endpoint, host, apiVersion];
+function getDestination(connectionString: string, options: ExporterOptions): readonly string[] | undefined {
+  // Resolve from the exporter so a different, hoisted REST runtime cannot determine the spool key.
+  const { createRequire } = process.getBuiltinModule('node:module');
+  const exporter = createRequire(getTelemetryRequire().resolve('@azure/monitor-opentelemetry-exporter'));
+  const rest = createRequire(exporter.resolve('@azure-rest/core-client'));
+  const runtime = createRequire(rest.resolve('@typespec/ts-http-runtime'));
+  const { ConnectionStringParser } = exporter('./utils/connectionStringParser.js') as {
+    ConnectionStringParser: { parse(value: string): { instrumentationkey?: string; ingestionendpoint?: string } };
+  };
+  const { buildRequestUrl } = runtime('./client/urlHelpers.js') as {
+    buildRequestUrl(endpoint: string, path: string, parameters: unknown[]): string;
+  };
+
+  const { instrumentationkey, ingestionendpoint } = ConnectionStringParser.parse(connectionString);
+  if (!instrumentationkey) return undefined;
+  const host = Object.hasOwn(options, 'host') ? options.host : ingestionendpoint?.trim() || defaultIngestionHost;
+  const endpoint = options.endpoint ?? `${host ?? defaultIngestionHost}/${options.apiVersion ?? 'v2.1'}`;
+  const url = new URL(buildRequestUrl(endpoint, ingestionPath, []));
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined;
+  url.hash = '';
+
+  // The prior key collapsed paths that can reach different collectors. It cannot identify a safe replay route.
+  return ['wire-url', instrumentationkey, url.href];
 }
 
-function parseConnectionFields(connectionString: string) {
-  const fields = new Map<string, string>();
-  let valid = true;
-  for (const field of connectionString.split(';')) {
-    const parts = field.split('=');
-    if (parts.length === 2) {
-      const [key, value] = parts;
-      fields.set(key.toLowerCase(), value);
-    } else {
-      valid = false;
-    }
-  }
-  return { fields, valid };
-}
-
-function getIngestionHost(fields: ReadonlyMap<string, string>, valid: boolean): string {
-  // Azure retains explicit settings after a malformed field, but skips suffix expansion and sanitization.
-  const location = fields.get('location');
-  const suffix = valid ? fields.get('endpointsuffix') : undefined;
-  const locationPrefix = location ? `${location}.` : '';
-  const defaultHost = suffix ? `https://${locationPrefix}dc.${suffix}` : defaultIngestionHost;
-  let ingestionHost = (fields.get('ingestionendpoint') || defaultHost).trim();
-  if (valid) {
-    if (!ingestionHost.includes('https://')) ingestionHost = ingestionHost.replace('http://', 'https://');
-    ingestionHost = ingestionHost.replace(/\/$/, '');
-  }
-  return ingestionHost || defaultIngestionHost;
-}
-
-function getDestination(connectionString: string, options: ExporterOptions): Destination {
-  const fallback = rawDestination(connectionString, options);
-  const { fields, valid } = parseConnectionFields(connectionString);
-  const instrumentationKey = fields.get('instrumentationkey');
-  if (!instrumentationKey) return { identity: fallback };
-
-  const host = Object.hasOwn(options, 'host')
-    ? (options.host ?? defaultIngestionHost)
-    : getIngestionHost(fields, valid);
-  try {
-    const endpoint = options.endpoint ?? `${host}/${options.apiVersion ?? 'v2.1'}`;
-    const url = new URL(`${endpoint}${ingestionPath}`);
-    if (url.protocol === 'https:' || url.protocol === 'http:') {
-      url.hash = '';
-      // Match the REST client's slash normalization and keep the spool key format for existing routes.
-      const route = url.href.replace(/([^:]\/)\/+/g, '$1');
-      const endpointRoute = !url.search && route.endsWith(ingestionPath);
-      const normalized = endpointRoute ? new URL(route.slice(0, -ingestionPath.length)).href : route;
-      const identity = endpointRoute ? [instrumentationKey, normalized] : [instrumentationKey, route, 'request-url'];
-      const previous = new URL(endpoint).href;
-      const previousIdentity =
-        valid && (!endpointRoute || previous !== normalized) ? [instrumentationKey, previous] : undefined;
-      return { identity, previousIdentity };
-    }
-  } catch {
-    // Keep malformed settings isolated instead of guessing an ingestion destination.
-  }
-  return { identity: fallback };
-}
-
-function spoolPath(
-  destination: string | readonly unknown[],
-  cloudRoleName: string | null | undefined,
-  userId?: number,
-): string {
+function spoolPath(destination: readonly string[], cloudRoleName: string | null | undefined, userId?: number): string {
   const scope = createHash('sha256')
     .update(JSON.stringify([destination, cloudRoleName, process.cwd(), userId]))
     .digest('hex');
@@ -167,36 +124,24 @@ export function enableFatalExceptionTracking(
 
   try {
     const userId = process.getuid?.();
-    const { identity, previousIdentity } = getDestination(options.connectionString, options);
+    const identity = getDestination(options.connectionString, options);
+    if (!identity) return undefined;
     const directory = spoolPath(identity, cloudRoleName, userId);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (!isPrivateSpool(directory, userId)) return;
-
-    const directories = [directory];
-    if (previousIdentity) {
-      const previous = spoolPath(previousIdentity, cloudRoleName, userId);
-      if (isPrivateSpool(previous, userId)) directories.push(previous);
-    }
-    const previousFallback = spoolPath(rawDestination(options.connectionString, options), cloudRoleName, userId);
-    if (previousFallback !== directory && isPrivateSpool(previousFallback, userId)) directories.push(previousFallback);
-    // Previous versions keyed files by the raw connection string, without endpoint overrides.
-    if (options.endpoint === undefined && options.host === undefined && options.apiVersion === undefined) {
-      const legacy = spoolPath(options.connectionString, cloudRoleName, userId);
-      if (isPrivateSpool(legacy, userId)) directories.push(legacy);
-    }
 
     void stopActiveTracking?.();
     activeDirectory = directory;
     process.on('uncaughtExceptionMonitor', persistFatalException);
     const backoff = createDestinationBackoff(identity, userId);
-    const stopReplays = directories.map((spool) => startReplay(spool, options, backoff, cloudRoleName));
-    const stop = async () => {
+    const stopReplay = startReplay(directory, options, backoff, cloudRoleName);
+    const stop = () => {
       if (stopActiveTracking === stop) {
         stopActiveTracking = undefined;
         activeDirectory = undefined;
         process.off('uncaughtExceptionMonitor', persistFatalException);
       }
-      await Promise.all(stopReplays.map((stopReplay) => stopReplay()));
+      return stopReplay();
     };
     stopActiveTracking = stop;
     return stop;

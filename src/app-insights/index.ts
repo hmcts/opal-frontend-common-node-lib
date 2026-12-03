@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import type * as ApplicationInsights from 'applicationinsights';
 import type * as Resources from '@opentelemetry/resources';
 import type AppInsightConfig from '../interfaces/app-insights-config.js';
@@ -56,9 +57,10 @@ const unsupportedSdk =
 
 function resolveSdk(supplied?: AppInsightsSdk): AppInsightsSdk {
   if (!supplied) return loadTelemetryModule<typeof ApplicationInsights>('applicationinsights');
+  if (!types.isModuleNamespaceObject(supplied)) return supplied;
   // An ESM namespace snapshots the CJS defaultClient before setup. Use its live CJS export.
   const commonJsSdk = (supplied as AppInsightsSdk & { default?: AppInsightsSdk }).default;
-  return commonJsSdk?.setup === supplied.setup ? commonJsSdk : supplied;
+  return commonJsSdk ?? supplied;
 }
 
 function getAzureClient(sdk: AppInsightsSdk): AzureClient | undefined {
@@ -124,16 +126,14 @@ function startAzureTelemetry(
 
 function configureAzureMonitoring(
   configuration: AzureConfiguration,
-  client: AzureClient | undefined,
+  client: AzureClient,
   cloudRoleName: string | null,
-  monitor: MonitorConfiguration | undefined,
+  monitor: MonitorConfiguration,
 ): boolean {
   const { setAzureMonitorOptions } = configuration;
-  const canConfigure = typeof setAzureMonitorOptions === 'function';
-  if (!canConfigure && !client) return true;
-  if (!canConfigure || !client) return declineStartup(unsupportedSdk);
+  if (typeof setAzureMonitorOptions !== 'function') return declineStartup(unsupportedSdk);
 
-  const http = monitor?.instrumentationOptions?.http;
+  const http = monitor.instrumentationOptions?.http;
   const { resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
   setAzureMonitorOptions.call(configuration, {
     tracesPerSecond: 0,
@@ -161,19 +161,19 @@ function configureAzureMonitoring(
 }
 
 function startSdk(sdk: AppInsightsSdk, connectionString: string, cloudRoleName: string | null): boolean {
+  // A structural adapter can hide the v3 methods while still starting the v3 SDK.
+  const vendorConfiguration = getVendorConfiguration(sdk);
+  if (!vendorConfiguration) return declineStartup(unsupportedSdk);
   if (!canInitializeAzureClient(getAzureClient(sdk))) return false;
   const setup = sdk.setup(connectionString) as AzureConfiguration;
   const client = getAzureClient(sdk);
+  if (!client) return declineStartup(unsupportedSdk);
   if (!canInitializeAzureClient(client)) return false;
-  if (typeof setup.setAzureMonitorOptions === 'function' && !client) return declineStartup(unsupportedSdk);
-  const vendorConfiguration = client ? getVendorConfiguration(sdk) : undefined;
-  // Starting v3 without its safeguards could expose query data or alter fatal exit behavior.
-  if (client && !vendorConfiguration) return declineStartup(unsupportedSdk);
   const configuration = setup
     .setDistributedTracingMode(sdk.DistributedTracingModes.AI_AND_W3C)
     .setAutoCollectRequests(true)
     .setAutoCollectPerformance(true, false)
-    .setAutoCollectExceptions(!client)
+    .setAutoCollectExceptions(false)
     .setAutoCollectDependencies(true)
     .setAutoCollectConsole(true, false)
     .setAutoCollectPreAggregatedMetrics(true)
@@ -181,23 +181,22 @@ function startSdk(sdk: AppInsightsSdk, connectionString: string, cloudRoleName: 
     .setInternalLogging(false, true)
     .enableWebInstrumentation(false) as AzureConfiguration;
 
-  if (!configureAzureMonitoring(configuration, client, cloudRoleName, vendorConfiguration?.monitor)) return false;
+  if (!configureAzureMonitoring(configuration, client, cloudRoleName, vendorConfiguration.monitor)) return false;
   const applicationLogLevel = getApplicationLogLevel();
   try {
     if (!withSafeVendorConfiguration(vendorConfiguration, () => configuration.start())) {
       return declineStartup('Unable to install Application Insights v3 startup safeguards.');
     }
-    if (client && !didInitializeAzureClient(sdk, client)) {
+    if (!didInitializeAzureClient(sdk, client)) {
       return declineStartup('Application Insights v3 did not complete initialization.');
     }
 
     if (cloudRoleName) {
       sdk.defaultClient.context.tags[sdk.defaultClient.context.keys.cloudRole] = cloudRoleName;
     }
-    if (client && vendorConfiguration)
-      startAzureTelemetry(client, cloudRoleName, applicationLogLevel, vendorConfiguration.monitor);
+    startAzureTelemetry(client, cloudRoleName, applicationLogLevel, vendorConfiguration.monitor);
   } finally {
-    if (client) restoreApplicationLogLevel(applicationLogLevel);
+    restoreApplicationLogLevel(applicationLogLevel);
   }
   sdk.defaultClient.trackTrace({
     message: 'App insights activated',
