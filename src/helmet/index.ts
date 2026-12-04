@@ -7,7 +7,6 @@ const logger = Logger.getLogger('helmet');
 const self = "'self'";
 const dynatraceDomain = '*.dynatrace.com';
 const LaunchDarklyDomain = '*.launchdarkly.com';
-const azureDomain = '*.azure.com';
 const applicationInsightsDomain = '*.applicationinsights.azure.com';
 /**
  * Module that enables helmet in the application
@@ -42,7 +41,7 @@ export class Helmet {
         helmet({
           contentSecurityPolicy: {
             directives: {
-              connectSrc: [self, dynatraceDomain, LaunchDarklyDomain, azureDomain, applicationInsightsDomain],
+              connectSrc: [self, dynatraceDomain, LaunchDarklyDomain, applicationInsightsDomain],
               defaultSrc: ["'none'"],
               fontSrc: [self, 'data:'],
               imgSrc: [self],
