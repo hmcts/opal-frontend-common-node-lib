@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
-import * as appInsights from 'applicationinsights';
+import { getActiveOperationId } from '../../app-insights/operation-id.js';
 
 type HeaderValue = string | string[] | undefined;
 
@@ -14,16 +14,12 @@ function firstHeaderValue(value: HeaderValue): string | undefined {
   return value;
 }
 
-function getActiveAppInsightsOperationId(): string | undefined {
-  return appInsights.getCorrelationContext()?.operation?.id;
-}
-
 /**
  * Resolves the operation id used to correlate proxy failures across logs, dependencies, and frontend errors.
  */
 export function resolveOperationId(
   req: { headers: IncomingHttpHeaders },
-  activeOperationId = getActiveAppInsightsOperationId(),
+  activeOperationId = getActiveOperationId(),
 ): string {
   if (activeOperationId) {
     return activeOperationId;

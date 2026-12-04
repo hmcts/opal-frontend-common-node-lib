@@ -11,6 +11,10 @@ The format is based on Keep a Changelog and this project follows semantic versio
   script into an SSR document. Existing consumers are unaffected unless they call the helper.
 
 ### Changed
+- Upgrade server monitoring to Application Insights 3.x and require Node.js 24.22.1+ (24.x) or 26.12.1+ (26.x).
+- Preserve proxy and SSO operation IDs with Application Insights 3.x. Extended performance metrics are unavailable in the new SDK.
+- Omit incoming query strings from HTTP spans and preserve array-form headers on outgoing requests.
+- Collect HMCTS application logs and replay locally saved fatal exceptions when monitoring starts again.
 - Add `opalFileHandlingServiceUrl` to `ProxyConfiguration` and its defaults, with an initial value of `null`.
   Consumers constructing configuration literals must include this field or spread `DEFAULT_PROXY_CONFIG`.
 - _Add entries here for each PR that changes public behavior, exports, or consumer configuration._

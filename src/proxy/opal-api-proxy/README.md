@@ -7,12 +7,11 @@ safe.
 
 ## Distributed tracing
 
-When the consuming Node server enables `AppInsights`, this library configures the
-Application Insights SDK for both legacy Application Insights correlation and W3C
-trace context. The SDK accepts an incoming browser `traceparent` header and
-derives a child `traceparent` header for the proxy's outbound HTTP dependency.
-The child header has the same trace ID and a new span ID; it is not an unchanged
-copy of the browser header.
+When the consuming Node server enables `AppInsights`, the SDK continues an
+incoming W3C `traceparent` and creates a child span for the proxy's outbound HTTP
+dependency. The library also accepts legacy `Request-Id` headers with a W3C-compatible
+trace root and sends both headers for the outbound child span. Each header carries
+the same trace ID and the new child span ID.
 
 Requests that start on the server, including SSR requests, are correlated from
 the active server-side Application Insights request context instead. This makes

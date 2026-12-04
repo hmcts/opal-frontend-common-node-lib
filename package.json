@@ -1,11 +1,11 @@
 {
   "name": "@hmcts/opal-frontend-common-node",
   "type": "module",
-  "version": "0.0.48",
+  "version": "0.0.49",
   "license": "MIT",
   "description": "Common nodejs library components for opal",
   "engines": {
-    "node": ">=18"
+    "node": "^24.22.1 || ^26.12.1"
   },
   "repository": {
     "type": "git",
@@ -108,15 +108,19 @@
     "prettier": "prettier --check \"./src/**/*.{ts,js,json}\"",
     "prettier:fix": "prettier --write \"./src/**/*.{ts,js,json}\"",
     "audit:save": "yarn npm audit --recursive --environment production --json > yarn-known-issues || true",
-    "audit:check": "yarn npm audit --recursive --environment production --json > yarn-known-issues-current || true && jq -s '[.[] | select(.type==\"auditAdvisory\") | .data.advisory.id] | sort' yarn-known-issues-current > current-ids.json && jq -s '[.[] | select(.type==\"auditAdvisory\") | .data.advisory.id] | sort' yarn-known-issues > known-ids.json && diff -q known-ids.json current-ids.json || (echo '❌ New vulnerabilities detected. Please review.' && exit 1)"
+    "audit:check": "node scripts/check-npm-audit.cjs"
   },
   "dependencies": {
+    "@azure/monitor-opentelemetry-exporter": ">=1.0.0-beta.46 <1.0.0-c || ^1.0.0",
     "@azure/msal-browser": "^5.0.0",
     "@hmcts/info-provider": "^1.1.0",
     "@hmcts/nodejs-healthcheck": "^1.8.5",
     "@hmcts/nodejs-logging": "^4.0.4",
     "@hmcts/properties-volume": "^1.1.0",
-    "applicationinsights": "~2.9.6",
+    "@opentelemetry/api": "~1.9.1",
+    "@opentelemetry/core": "^2.10.0",
+    "@opentelemetry/resources": "^2.10.0",
+    "applicationinsights": "~3.17.0",
     "axios": "^1.6.2",
     "body-parser": "^2.0.0",
     "config": "^5.0.0",

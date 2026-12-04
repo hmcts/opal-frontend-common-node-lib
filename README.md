@@ -23,9 +23,11 @@ This is a shared Node.js library containing common middleware, configurations, a
 
 Ensure you have the following installed:
 
-- [Node.js](https://nodejs.org/) v18 or later
+- [Node.js](https://nodejs.org/) (see `engines.node` in [package.json](./package.json))
 - [Yarn](https://yarnpkg.com/) v4.x (Berry)
 - ESM-compatible consumer setup (`import` syntax). CommonJS `require()` is not supported.
+
+The Application Insights integration test uses the `openssl` command to generate a temporary certificate for local telemetry ingestion.
 
 ### Install Dependencies
 
@@ -174,6 +176,21 @@ import {
 ```
 
 Refer to the `exports` block in `package.json` for the full list of available modules.
+
+### Application Insights in bundled SSR
+
+When injecting Application Insights v3 in a Webpack or esbuild server bundle, keep `applicationinsights` external so Node.js loads it. Use a default import and pass the SDK to `AppInsights` before starting it.
+
+```ts
+import sdk from 'applicationinsights';
+import { AppInsights } from '@hmcts/opal-frontend-common-node/app-insights';
+
+const appInsights = new AppInsights(sdk);
+```
+
+`AppInsights.enable()` verifies the SDK before setup so it can install its safeguards during initialization. It emits a warning and returns `enabled: false` for namespace objects created by bundlers from `import * as sdk`, adapters, SDKs without the v3 safeguards, and already initialized SDKs. Native Node.js ESM namespace imports are supported.
+
+To reuse a previously started SDK, await `sdk.defaultClient.shutdown()` and call `sdk.dispose()` before passing the module to `AppInsights`.
 
 ## Dynatrace SSR helper
 
