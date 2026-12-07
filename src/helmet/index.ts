@@ -5,8 +5,10 @@ import { randomBytes } from 'node:crypto';
 
 const logger = Logger.getLogger('helmet');
 const self = "'self'";
+const unsafeInline = "'unsafe-inline'";
 const dynatraceDomain = '*.dynatrace.com';
 const LaunchDarklyDomain = '*.launchdarkly.com';
+const azureDomain = '*.azure.com';
 const applicationInsightsDomain = '*.applicationinsights.azure.com';
 /**
  * Module that enables helmet in the application
@@ -19,13 +21,15 @@ export class Helmet {
     this.developmentMode = developmentMode;
   }
 
-  public enableFor(app: express.Express, enabled: boolean): void {
+  public enableFor(app: express.Express, enabled: boolean, strict = false): void {
     if (enabled) {
       logger.info('Helmet enabled');
-      app.use((_req, res, next) => {
-        res.locals['cspNonce'] = randomBytes(32).toString('base64');
-        next();
-      });
+      if (strict) {
+        app.use((_req, res, next) => {
+          res.locals['cspNonce'] = randomBytes(32).toString('base64');
+          next();
+        });
+      }
       // include default helmet functions
       const scriptSrc = [self, dynatraceDomain, "'sha256-+6WnXIl4mbFTCARd8N3COQmT3bJJmo32N8q8ZSQAIcU='"];
 
@@ -41,14 +45,27 @@ export class Helmet {
         helmet({
           contentSecurityPolicy: {
             directives: {
-              connectSrc: [self, dynatraceDomain, LaunchDarklyDomain, applicationInsightsDomain],
+              connectSrc: [
+                self,
+                dynatraceDomain,
+                LaunchDarklyDomain,
+                ...(strict ? [] : [azureDomain]),
+                applicationInsightsDomain,
+              ],
               defaultSrc: ["'none'"],
               fontSrc: [self, 'data:'],
               imgSrc: [self],
               objectSrc: [self],
               scriptSrc,
-              styleSrc: [self, (_req, res) => `'nonce-${(res as express.Response).locals['cspNonce']}'`],
-              styleSrcAttr: ["'none'"],
+              ...(strict
+                ? {
+                    styleSrc: [self, (_req, res) => `'nonce-${(res as express.Response).locals['cspNonce']}'`],
+                    styleSrcAttr: ["'none'"],
+                  }
+                : {
+                    styleSrc: [self, unsafeInline],
+                    scriptSrcAttr: [unsafeInline],
+                  }),
             },
           },
           referrerPolicy: { policy: 'origin' },

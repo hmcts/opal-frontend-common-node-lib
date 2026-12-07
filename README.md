@@ -175,6 +175,11 @@ import {
 
 Refer to the `exports` block in `package.json` for the full list of available modules.
 
+`new Helmet(developmentMode).enableFor(app, enabled, strict)` accepts an optional `strict` boolean that defaults to
+`false`, preserving the previous CSP. Pass `true` to require nonces for inline styles, block inline style attributes and
+event handlers, and remove `*.azure.com` from `connect-src`. In strict mode, the middleware provides a per-response
+nonce in `res.locals.cspNonce` for use in style tags.
+
 ## Dynatrace SSR helper
 
 `@hmcts/opal-frontend-common-node/dynatrace` exports `addDynatraceScript(document, { enabled, scriptUrl })` and `getDynatraceScriptUrl(configuration)`. Applications opt in explicitly. The helper accepts a complete HTTPS `.js` URL on a `dynatrace.com` subdomain, escapes it for HTML, and inserts an asynchronous script at the start of `<head>` with `crossorigin="anonymous"`. Disabled, missing, or invalid configuration returns the original document. It does not enable or disable monitoring; applications can add that control separately when needed.
