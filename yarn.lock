@@ -314,11 +314,11 @@ __metadata:
   linkType: hard
 
 "@azure/msal-browser@npm:^5.0.0, @azure/msal-browser@npm:^5.5.0":
-  version: 5.31.1
-  resolution: "@azure/msal-browser@npm:5.31.1"
+  version: 5.31.2
+  resolution: "@azure/msal-browser@npm:5.31.2"
   dependencies:
     "@azure/msal-common": "npm:16.18.0"
-  checksum: 10c0/c1c41db0cbef5878d881078b36f380a8b9888cb6087c8378bd3b4d0ea05bb032398fe4b054fb6db5b91b6146b38185054b98c9c85ac0aa811eb40bd9ecfe3a22
+  checksum: 10c0/889cb517943cea2b07203d1b2b7ee2731d449bee037680c9eb7ce24b9938304727837359b637bbc318015ec314fe70c2b9a8ca400549c58d31d7d91b2611330f
   languageName: node
   linkType: hard
 
