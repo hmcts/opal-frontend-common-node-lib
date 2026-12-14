@@ -1,0 +1,13 @@
+# Match the team-review scope in Main Protection - Review Enforcement.
+* @hmcts/opal-frontend-developers
+
+# Admins own CI, publishing, build tooling, and audit policy.
+/.github/** @hmcts/opal-admins
+/.yarnrc.yml @hmcts/opal-admins
+/tsconfig.json @hmcts/opal-admins
+/scripts/** @hmcts/opal-admins
+/yarn-known-issues @hmcts/opal-admins
+
+# Root dependency files have no code owner. General approvals and CI still apply.
+/package.json
+/yarn.lock
