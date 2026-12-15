@@ -12,6 +12,8 @@ import ProxyConfiguration from '../interfaces/proxy-config.js';
 import SsoConfiguration from '../interfaces/sso-config.js';
 import SessionConfiguration from '../interfaces/session-config.js';
 import ssoLogoutCallback from '../sso/sso-logout-callback.js';
+import ssoSilentRenew from '../sso/sso-silent-renew.js';
+import { restoreSessionTokenCache } from '../sso/session-token-cache.js';
 import OpalUserServiceConfig from '../interfaces/opal-user-service-config.js';
 import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { getUserState } from '../user-state/index.js';
@@ -49,17 +51,28 @@ export class Routes {
       throw new Error('Missing essential SSO configuration fields: clientId, clientSecret, or tenantId');
     }
 
-    // SSO CONFIGURATION
-    const confidentialClient = createMsalInstance(
-      routesConfiguration.clientId,
-      routesConfiguration.clientSecret,
-      routesConfiguration.tenantId,
-      routesConfiguration.microsoftUrl,
-    );
+    const createSessionMsalInstance = (req: Request) => {
+      const confidentialClient = createMsalInstance(
+        routesConfiguration.clientId,
+        routesConfiguration.clientSecret,
+        routesConfiguration.tenantId,
+        routesConfiguration.microsoftUrl,
+      );
+
+      restoreSessionTokenCache(req, confidentialClient);
+
+      return confidentialClient;
+    };
 
     // LOGIN
     app.get(ssoConfiguration.login, (req: Request, res: Response, next: NextFunction) =>
-      ssoLogin(res, next, confidentialClient, routesConfiguration.frontendHostname, ssoConfiguration.loginCallback),
+      ssoLogin(
+        res,
+        next,
+        createSessionMsalInstance(req),
+        routesConfiguration.frontendHostname,
+        ssoConfiguration.loginCallback,
+      ),
     );
 
     // LOGIN CALLBACK
@@ -67,7 +80,7 @@ export class Routes {
       ssoLoginCallback({
         req,
         res,
-        msalInstance: confidentialClient,
+        msalInstance: createSessionMsalInstance(req),
         ssoLoginCallback: ssoConfiguration.loginCallback,
         frontendHostname: routesConfiguration.frontendHostname,
         internalServerErrorPath: routesConfiguration.internalServerErrorPath,
@@ -94,6 +107,20 @@ export class Routes {
 
     // AUTHENTICATED
     app.get(ssoConfiguration.authenticated, (req: Request, res: Response) => ssoAuthenticated(req, res));
+
+    // MSAL uses the token cache persisted in the user's server-side session for silent renewal.
+    app.post('/sso/silent-renew', async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        await ssoSilentRenew({
+          req,
+          res,
+          msalInstance: createSessionMsalInstance(req),
+          clientId: routesConfiguration.clientId,
+        });
+      } catch (error) {
+        next(error);
+      }
+    });
   }
 
   private setupStubRoutes(

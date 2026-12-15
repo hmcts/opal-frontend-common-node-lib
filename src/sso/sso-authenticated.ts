@@ -7,7 +7,7 @@ import { Jwt } from '../utils/index.js';
  * Behavior:
  * - Reads the access token from `req.session.securityToken?.access_token`.
  * - Prevents caching of the endpoint by setting the `Cache-Control: no-store, must-revalidate` header.
- * - If the token is missing or expired (determined by `Jwt.isJwtExpired`), responds with HTTP 401 and sends `false`.
+ * - If the token is missing or expired, responds with HTTP 401 and sends `false`.
  * - If the token is present and not expired, responds with HTTP 200 and sends `true`.
  *
  * @param req - Express Request; expected to contain `session.securityToken?.access_token` (string).
@@ -16,7 +16,7 @@ import { Jwt } from '../utils/index.js';
  *
  * @remarks
  * This endpoint is a lightweight authentication status check and has the side-effect of modifying response headers
- * and sending an HTTP status and boolean payload. It relies on `Jwt.isJwtExpired` for token expiry checks.
+ * and sending an HTTP status and boolean payload. It relies on `Jwt.isJwtExpired`.
  *
  * @example
  * // GET /sso/authenticated

@@ -12,9 +12,17 @@ const sessionExpiry = (
   const accessToken = req.session.securityToken?.access_token;
   if (accessToken) {
     const payload = Jwt.parseJwt(accessToken);
-    const jwtExpiry = testMode
-      ? DateTime.now().plus({ milliseconds: expiryTimeInMilliseconds }).toISO()
-      : DateTime.fromMillis(payload.exp * 1000).toISO();
+    let tokenExpiry: DateTime;
+    if (testMode) {
+      tokenExpiry = req.session.testExpiry
+        ? DateTime.fromISO(req.session.testExpiry)
+        : DateTime.now().plus({ milliseconds: expiryTimeInMilliseconds });
+      req.session.testExpiry = tokenExpiry.toISO() ?? undefined;
+    } else {
+      tokenExpiry = DateTime.fromMillis(payload.exp * 1000);
+      delete req.session.testExpiry;
+    }
+    const jwtExpiry = tokenExpiry.toISO();
 
     res.status(200).send({
       expiry: jwtExpiry,

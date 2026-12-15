@@ -3,6 +3,7 @@ import { ConfidentialClientApplication } from '@azure/msal-node';
 import 'express-session';
 import { SecurityToken } from '../interfaces/index.js';
 import { Logger } from '@hmcts/nodejs-logging';
+import { persistSessionTokenCache } from './session-token-cache.js';
 import { handleCheckUser } from '../services/opal-user-service.js';
 import OpalUserServiceConfiguration from '../interfaces/opal-user-service-config.js';
 import type UserStateConfiguration from '../interfaces/user-state-config.js';
@@ -117,9 +118,12 @@ export default async function ssoLoginCallbackHandler({
     const securityToken: SecurityToken = {
       user_state: undefined,
       access_token: accessToken,
+      accountHomeId: response.account?.homeAccountId,
     };
 
     req.session.securityToken = securityToken;
+    delete req.session.testExpiry;
+    persistSessionTokenCache(req, msalInstance);
 
     req.session.save(() => {
       logger.info('SSO login callback completed, redirecting to frontend');

@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { InteractionRequiredAuthError } from '@azure/msal-node';
+import ssoSilentRenew from '../../dist/sso/sso-silent-renew.js';
+
+const createResponse = () => ({
+  statusCode: undefined,
+  body: undefined,
+  headers: {},
+  setHeader(name, value) {
+    this.headers[name] = value;
+  },
+  status(code) {
+    this.statusCode = code;
+    return this;
+  },
+  json(body) {
+    this.body = body;
+    return this;
+  },
+});
+
+const createRequest = (securityToken) => ({
+  session: {
+    securityToken,
+    save(callback) {
+      callback();
+    },
+  },
+});
+
+test('returns interaction-required when the session has no MSAL account id', async () => {
+  const req = createRequest({
+    access_token: 'old-token',
+  });
+  const res = createResponse();
+  let acquireTokenSilentCalled = false;
+  const msalInstance = {
+    getTokenCache: () => ({ getAccountByHomeId: async () => null }),
+    acquireTokenSilent: async () => {
+      acquireTokenSilentCalled = true;
+    },
+  };
+
+  await ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
+
+  assert.equal(acquireTokenSilentCalled, false);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['Cache-Control'], 'no-store');
+  assert.deepEqual(res.body, { status: 'interaction-required' });
+});
+
+test('uses MSAL silent acquisition and persists the renewed token and cache before responding', async () => {
+  const req = createRequest({
+    access_token: 'old-token',
+    accountHomeId: 'account-id',
+  });
+  req.session.testExpiry = '2026-12-07T12:00:00.000Z';
+  const res = createResponse();
+  const account = { homeAccountId: 'account-id' };
+  const expiresOn = new Date('2026-12-07T12:00:00.000Z');
+  let saved = false;
+  let silentRequest;
+  req.session.save = (callback) => {
+    saved = true;
+    callback();
+  };
+  const msalInstance = {
+    getTokenCache: () => ({
+      getAccountByHomeId: async () => account,
+      serialize: () => 'serialized-msal-cache',
+    }),
+    acquireTokenSilent: async (request) => {
+      silentRequest = request;
+      return { accessToken: 'new-token', expiresOn };
+    },
+  };
+
+  await ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
+
+  assert.equal(silentRequest.account, account);
+  assert.deepEqual(silentRequest.scopes, ['api://client-id/opalinternaluser']);
+  assert.equal(silentRequest.forceRefresh, true);
+  assert.equal(req.session.securityToken.access_token, 'new-token');
+  assert.equal(req.session.testExpiry, undefined);
+  assert.equal(req.session.msalTokenCache, 'serialized-msal-cache');
+  assert.equal(saved, true);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { status: 'renewed', expiry: expiresOn.toISOString() });
+});
+
+test('returns interaction-required when MSAL requires user interaction', async () => {
+  const req = createRequest({
+    access_token: 'old-token',
+    accountHomeId: 'account-id',
+  });
+  const res = createResponse();
+  const msalInstance = {
+    getTokenCache: () => ({ getAccountByHomeId: async () => ({ homeAccountId: 'account-id' }) }),
+    acquireTokenSilent: async () => {
+      throw new InteractionRequiredAuthError('interaction_required', 'User interaction is required');
+    },
+  };
+
+  await ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { status: 'interaction-required' });
+  assert.equal(req.session.securityToken.access_token, 'old-token');
+});
+
+test('propagates unexpected renewal failures to the Express route error handler', async () => {
+  const req = createRequest({
+    access_token: 'old-token',
+    accountHomeId: 'account-id',
+  });
+  const res = createResponse();
+  const renewalError = new Error('network failure');
+  const msalInstance = {
+    getTokenCache: () => ({ getAccountByHomeId: async () => ({ homeAccountId: 'account-id' }) }),
+    acquireTokenSilent: async () => {
+      throw renewalError;
+    },
+  };
+
+  await assert.rejects(
+    ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' }),
+    (error) => error === renewalError,
+  );
+  assert.equal(req.session.securityToken.access_token, 'old-token');
+});
+
+test('does not impose a separate OPAL session deadline on renewal', async () => {
+  const req = createRequest({
+    access_token: 'old-token',
+    accountHomeId: 'account-id',
+  });
+  const res = createResponse();
+  const expiresOn = new Date(Date.now() + 60 * 60 * 1000);
+  const msalInstance = {
+    getTokenCache: () => ({
+      getAccountByHomeId: async () => ({ homeAccountId: 'account-id' }),
+      serialize: () => 'serialized-msal-cache',
+    }),
+    acquireTokenSilent: async () => {
+      return { accessToken: 'new-token', expiresOn };
+    },
+  };
+
+  await ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
+
+  assert.deepEqual(res.body, { status: 'renewed', expiry: expiresOn.toISOString() });
+});
