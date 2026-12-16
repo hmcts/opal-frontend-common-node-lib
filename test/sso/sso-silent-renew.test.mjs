@@ -89,6 +89,39 @@ test('uses MSAL silent acquisition and persists the renewed token and cache befo
   assert.deepEqual(res.body, { status: 'renewed', expiry: expiresOn.toISOString() });
 });
 
+test('restarts the configured test expiry after a successful renewal', async () => {
+  const req = createRequest({
+    access_token: 'old-token',
+    accountHomeId: 'account-id',
+  });
+  const res = createResponse();
+  const msalInstance = {
+    getTokenCache: () => ({
+      getAccountByHomeId: async () => ({ homeAccountId: 'account-id' }),
+      serialize: () => 'serialized-msal-cache',
+    }),
+    acquireTokenSilent: async () => ({
+      accessToken: 'new-token',
+      expiresOn: new Date(Date.now() + 60 * 60 * 1000),
+    }),
+  };
+  const beforeRenewal = Date.now();
+
+  await ssoSilentRenew({
+    req,
+    res,
+    msalInstance,
+    clientId: 'client-id',
+    testMode: true,
+    expiryTimeInMilliseconds: 5 * 60 * 1000,
+  });
+
+  const expiry = Date.parse(res.body.expiry);
+  assert.ok(expiry >= beforeRenewal + 5 * 60 * 1000);
+  assert.ok(expiry <= Date.now() + 5 * 60 * 1000);
+  assert.equal(req.session.testExpiry, res.body.expiry);
+});
+
 test('returns interaction-required when MSAL requires user interaction', async () => {
   const req = createRequest({
     access_token: 'old-token',

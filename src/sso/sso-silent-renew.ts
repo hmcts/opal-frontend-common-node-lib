@@ -11,6 +11,8 @@ export interface SsoSilentRenewOptions {
   res: Response;
   msalInstance: ConfidentialClientApplication;
   clientId: string;
+  testMode: boolean;
+  expiryTimeInMilliseconds: number;
 }
 
 /**
@@ -21,6 +23,8 @@ export default async function ssoSilentRenew({
   res,
   msalInstance,
   clientId,
+  testMode,
+  expiryTimeInMilliseconds,
 }: SsoSilentRenewOptions): Promise<void> {
   res.setHeader('Cache-Control', 'no-store');
 
@@ -64,12 +68,19 @@ export default async function ssoSilentRenew({
     ...securityToken,
     access_token: tokenResponse.accessToken,
   };
-  delete req.session.testExpiry;
+  const expiry = testMode
+    ? new Date(Date.now() + expiryTimeInMilliseconds).toISOString()
+    : tokenResponse.expiresOn.toISOString();
+  if (testMode) {
+    req.session.testExpiry = expiry;
+  } else {
+    delete req.session.testExpiry;
+  }
   persistSessionTokenCache(req, msalInstance);
 
   await new Promise<void>((resolve, reject) => {
     req.session.save((error) => (error ? reject(error) : resolve()));
   });
 
-  res.status(200).json({ status: 'renewed', expiry: tokenResponse.expiresOn.toISOString() });
+  res.status(200).json({ status: 'renewed', expiry });
 }

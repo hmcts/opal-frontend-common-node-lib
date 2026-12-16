@@ -43,6 +43,7 @@ export class Routes {
     app: Application,
     ssoConfiguration: SsoConfiguration,
     routesConfiguration: RoutesConfiguration,
+    expiryConfiguration: ExpiryConfiguration,
     opalUserServiceConfig: OpalUserServiceConfig,
     userStateConfiguration: UserStateConfiguration,
     opalUserServiceUrl: string,
@@ -116,6 +117,8 @@ export class Routes {
           res,
           msalInstance: createSessionMsalInstance(req),
           clientId: routesConfiguration.clientId,
+          testMode: expiryConfiguration.testMode,
+          expiryTimeInMilliseconds: expiryConfiguration.expiryTimeInMilliseconds,
         });
       } catch (error) {
         next(error);
@@ -191,6 +194,7 @@ export class Routes {
         app,
         ssoConfiguration,
         routesConfiguration,
+        expiryConfiguration,
         opalUserServiceConfig,
         userStateConfiguration,
         opalUserServiceUrl,
