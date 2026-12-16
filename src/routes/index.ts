@@ -86,6 +86,7 @@ export class Routes {
         frontendHostname: routesConfiguration.frontendHostname,
         internalServerErrorPath: routesConfiguration.internalServerErrorPath,
         clientId: routesConfiguration.clientId,
+        maxSessionLifetimeInMilliseconds: expiryConfiguration.maxSessionLifetimeInMilliseconds,
         opalUserServiceConfig,
         opalUserServiceUrl,
         userStateConfiguration,
@@ -119,6 +120,7 @@ export class Routes {
           clientId: routesConfiguration.clientId,
           testMode: expiryConfiguration.testMode,
           expiryTimeInMilliseconds: expiryConfiguration.expiryTimeInMilliseconds,
+          maxSessionLifetimeInMilliseconds: expiryConfiguration.maxSessionLifetimeInMilliseconds,
         });
       } catch (error) {
         next(error);
@@ -130,6 +132,7 @@ export class Routes {
     app: Application,
     ssoConfiguration: SsoConfiguration,
     routesConfiguration: RoutesConfiguration,
+    expiryConfiguration: ExpiryConfiguration,
     opalUserServiceUrl: string,
   ): void {
     // LOGIN
@@ -137,7 +140,7 @@ export class Routes {
 
     // LOGIN CALLBACK
     app.get(ssoConfiguration.loginCallback, (req: Request, res: Response, next: NextFunction) =>
-      ssoLoginCallbackStub(req, res, next, opalUserServiceUrl),
+      ssoLoginCallbackStub(req, res, next, opalUserServiceUrl, expiryConfiguration.maxSessionLifetimeInMilliseconds),
     );
 
     // LOGOUT
@@ -200,7 +203,7 @@ export class Routes {
         opalUserServiceUrl,
       );
     } else {
-      this.setupStubRoutes(app, ssoConfiguration, routesConfiguration, opalUserServiceUrl);
+      this.setupStubRoutes(app, ssoConfiguration, routesConfiguration, expiryConfiguration, opalUserServiceUrl);
     }
 
     this.setupUserStateRoute(app, userStateConfiguration, opalUserServiceConfig, opalUserServiceUrl);
@@ -212,6 +215,7 @@ export class Routes {
         expiryConfiguration.testMode,
         expiryConfiguration.expiryTimeInMilliseconds,
         expiryConfiguration.warningThresholdInMilliseconds,
+        expiryConfiguration.maxSessionLifetimeInMilliseconds,
       ),
     );
   }

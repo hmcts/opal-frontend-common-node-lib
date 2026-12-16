@@ -20,7 +20,7 @@ const createAccessToken = (expiresAt) => {
   return `header.${payload}.signature`;
 };
 
-test('reports the access-token expiry without imposing a separate session deadline', () => {
+test('uses the configured maximum lifetime for a session without a deadline', () => {
   const accessTokenExpiry = Date.now() + 60 * 60 * 1000;
   const req = {
     session: {
@@ -30,28 +30,33 @@ test('reports the access-token expiry without imposing a separate session deadli
     },
   };
   const res = createResponse();
+  const beforeSessionExpiry = Date.now();
 
-  sessionExpiry(req, res, false, 30 * 60 * 1000, 30 * 60 * 1000);
+  sessionExpiry(req, res, false, 30 * 60 * 1000, 30 * 60 * 1000, 30_000);
 
   assert.equal(res.statusCode, 200);
-  assert.equal(Date.parse(res.body.expiry), Math.floor(accessTokenExpiry / 1000) * 1000);
+  assert.equal(Date.parse(res.body.expiry), Date.parse(res.body.absoluteExpiry));
+  assert.ok(Date.parse(res.body.absoluteExpiry) >= beforeSessionExpiry + 30_000);
+  assert.ok(Date.parse(res.body.absoluteExpiry) <= Date.now() + 30_000);
+  assert.ok(Date.parse(res.body.absoluteExpiry) < accessTokenExpiry);
 });
 
-test('ignores legacy absolute session deadlines and reports the access-token expiry', () => {
+test('caps the access-token expiry at the absolute session deadline', () => {
   const accessTokenExpiry = Date.now() + 60 * 60 * 1000;
   const req = {
     session: {
       securityToken: {
         access_token: createAccessToken(accessTokenExpiry),
-        absoluteExpiresAt: new Date(Date.now() - 60_000).toISOString(),
       },
+      absoluteExpiresAt: new Date(Date.now() - 60_000).toISOString(),
     },
   };
   const res = createResponse();
 
   sessionExpiry(req, res, false, 30 * 60 * 1000, 30 * 60 * 1000);
 
-  assert.equal(Date.parse(res.body.expiry), Math.floor(accessTokenExpiry / 1000) * 1000);
+  assert.equal(Date.parse(res.body.expiry), Date.parse(req.session.absoluteExpiresAt));
+  assert.equal(res.body.absoluteExpiry, req.session.absoluteExpiresAt);
 });
 
 test('keeps the simulated expiry stable across page refreshes', () => {

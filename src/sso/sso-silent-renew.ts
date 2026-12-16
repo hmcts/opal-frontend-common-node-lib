@@ -3,6 +3,9 @@ import { Request, Response } from 'express';
 import 'express-session';
 import { Logger } from '@hmcts/nodejs-logging';
 import { persistSessionTokenCache } from './session-token-cache.js';
+import isSessionExpired from '../session/session-expiry/is-session-expired.js';
+import ensureSessionDeadline from '../session/session-expiry/ensure-session-deadline.js';
+import { DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS } from '../session/session-expiry/session-lifetime.js';
 
 const logger = Logger.getLogger('sso-silent-renew');
 
@@ -13,6 +16,7 @@ export interface SsoSilentRenewOptions {
   clientId: string;
   testMode: boolean;
   expiryTimeInMilliseconds: number;
+  maxSessionLifetimeInMilliseconds?: number;
 }
 
 /**
@@ -25,8 +29,15 @@ export default async function ssoSilentRenew({
   clientId,
   testMode,
   expiryTimeInMilliseconds,
+  maxSessionLifetimeInMilliseconds = DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS,
 }: SsoSilentRenewOptions): Promise<void> {
   res.setHeader('Cache-Control', 'no-store');
+
+  const absoluteExpiresAt = ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
+  if (isSessionExpired(absoluteExpiresAt)) {
+    res.status(200).json({ status: 'session-expired' });
+    return;
+  }
 
   const securityToken = req.session.securityToken;
   const accountHomeId = securityToken?.accountHomeId;
@@ -64,13 +75,21 @@ export default async function ssoSilentRenew({
     throw new Error('MSAL did not return an access token expiry');
   }
 
+  if (isSessionExpired(absoluteExpiresAt)) {
+    res.status(200).json({ status: 'session-expired' });
+    return;
+  }
+
   req.session.securityToken = {
     ...securityToken,
     access_token: tokenResponse.accessToken,
   };
-  const expiry = testMode
+  let expiry = testMode
     ? new Date(Date.now() + expiryTimeInMilliseconds).toISOString()
     : tokenResponse.expiresOn.toISOString();
+  if (absoluteExpiresAt && Date.parse(absoluteExpiresAt) < Date.parse(expiry)) {
+    expiry = absoluteExpiresAt;
+  }
   if (testMode) {
     req.session.testExpiry = expiry;
   } else {
@@ -82,5 +101,5 @@ export default async function ssoSilentRenew({
     req.session.save((error) => (error ? reject(error) : resolve()));
   });
 
-  res.status(200).json({ status: 'renewed', expiry });
+  res.status(200).json({ status: 'renewed', expiry, absoluteExpiry: absoluteExpiresAt ?? null });
 }

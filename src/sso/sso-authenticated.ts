@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { Jwt } from '../utils/index.js';
+import isSessionExpired from '../session/session-expiry/is-session-expired.js';
+import ensureSessionDeadline from '../session/session-expiry/ensure-session-deadline.js';
 
 /**
  * Express handler that verifies whether the current session has a valid (non-expired) access token.
@@ -31,7 +33,7 @@ const ssoAuthenticatedHandler = (req: Request, res: Response) => {
   // Don't allow caching of this endpoint
   res.header('Cache-Control', 'no-store, must-revalidate');
 
-  if (!accessToken || Jwt.isJwtExpired(accessToken)) {
+  if (!accessToken || Jwt.isJwtExpired(accessToken) || isSessionExpired(ensureSessionDeadline(req.session))) {
     res.status(401).send(false);
   } else {
     res.status(200).send(true);

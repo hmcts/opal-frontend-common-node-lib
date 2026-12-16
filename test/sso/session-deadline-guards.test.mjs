@@ -41,6 +41,39 @@ test('authenticated check rejects an expired access token', () => {
   assert.equal(res.headers['Cache-Control'], 'no-store, must-revalidate');
 });
 
+test('authenticated check rejects a token after the absolute session deadline', () => {
+  const req = {
+    session: {
+      securityToken: {
+        access_token: createAccessToken(Date.now() + 60 * 60 * 1000),
+      },
+      absoluteExpiresAt: new Date(Date.now() - 1_000).toISOString(),
+    },
+  };
+  const res = {
+    headers: {},
+    statusCode: undefined,
+    body: undefined,
+    header(name, value) {
+      this.headers[name] = value;
+      return this;
+    },
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    send(body) {
+      this.body = body;
+      return this;
+    },
+  };
+
+  ssoAuthenticated(req, res);
+
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body, false);
+});
+
 test('user-state handler rejects a request with an expired access token', async () => {
   const req = {
     session: {

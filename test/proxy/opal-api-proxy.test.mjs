@@ -49,16 +49,34 @@ async function request(url, headers = {}) {
   });
 }
 
-async function createProxyServer(target, timeoutInMilliseconds = 100) {
+async function createProxyServer(target, timeoutInMilliseconds = 100, session = {}) {
   const app = express();
   app.use((req, _res, next) => {
-    req.session = {};
+    req.session = session;
     next();
   });
   app.use('/opal-fines-service', opalApiProxy(target, false, timeoutInMilliseconds));
 
   return listen(app);
 }
+
+test('rejects authenticated proxy requests after the absolute session deadline', async () => {
+  let upstreamCalled = false;
+  const upstream = await listen((_req, res) => {
+    upstreamCalled = true;
+    res.end('unexpected upstream request');
+  });
+  const proxy = await createProxyServer(upstream.url, 100, {
+    securityToken: { access_token: 'session-token' },
+    absoluteExpiresAt: new Date(Date.now() - 1_000).toISOString(),
+  });
+
+  const response = await request(`${proxy.url}/opal-fines-service/accounts`);
+
+  assert.equal(response.statusCode, 401);
+  assert.deepEqual(JSON.parse(response.body), { status: 'session-expired' });
+  assert.equal(upstreamCalled, false);
+});
 
 function captureProxyWarn() {
   const logger = Logger.getLogger('opalApiProxy');

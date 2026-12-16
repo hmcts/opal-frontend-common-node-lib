@@ -1,6 +1,8 @@
 import { NextFunction, Request, Response } from 'express';
 import { Logger } from '@hmcts/nodejs-logging';
 import axios from 'axios';
+import ensureSessionDeadline from '../../session/session-expiry/ensure-session-deadline.js';
+import { DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS } from '../../session/session-expiry/session-lifetime.js';
 
 /**
  * Express middleware stub for handling SSO login callback in a testing environment.
@@ -12,6 +14,7 @@ import axios from 'axios';
  * @param res - Express response object.
  * @param next - Express next middleware function.
  * @param opalUserServiceUrl - The base URL of the Opal User Service, used to construct the token minting endpoint.
+ * @param maxSessionLifetimeInMilliseconds - Lifetime in milliseconds for a new session deadline. Defaults to 10 hours.
  *
  * @remarks
  * - If the 'email' query parameter is missing, the middleware logs an error and calls `next` with the error.
@@ -24,6 +27,7 @@ export default async function ssoLoginCallback(
   res: Response,
   next: NextFunction,
   opalUserServiceUrl: string,
+  maxSessionLifetimeInMilliseconds = DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS,
 ) {
   const logger = Logger.getLogger('login-callback-stub');
 
@@ -54,6 +58,7 @@ export default async function ssoLoginCallback(
 
     // Persist only what we need for subsequent calls
     req.session.securityToken = { user_state: undefined, access_token };
+    ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
 
     req.session.save((err) => {
       if (err) {

@@ -19,6 +19,8 @@ This folder contains the core server-side handlers and configuration for **Singl
 - **sso-silent-renew.ts**
   The POST-only `/sso/silent-renew` route attempts `acquireTokenSilent` using the MSAL token cache serialized into the server-side Express session. MSAL manages access and refresh token lifetimes; when silent acquisition requires user interaction, the handler returns `interaction-required` so the frontend can start the normal authorization-code login redirect. The serialized cache contains sensitive token material and must remain in the protected server-side session store; it must never be returned to the browser or logged.
 
+Successful SSO and stub logins set an absolute session deadline using `ExpiryConfiguration.maxSessionLifetimeInMilliseconds`, which defaults to 36,000,000 ms (10 hours). Silent token renewals do not extend it. Existing authenticated sessions without a deadline receive one on their first request after this change. The session expiry endpoint exposes the deadline, authenticated status and user-state checks reject expired sessions, and authenticated API proxy requests are rejected once it passes. The frontend sends the browser through the SSO logout route when the deadline is reached.
+
 - **sso-logout.ts**  
   Redirects the user to the Azure AD logout endpoint, with a post-logout redirect back to the application.
 

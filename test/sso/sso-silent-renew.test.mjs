@@ -86,7 +86,7 @@ test('uses MSAL silent acquisition and persists the renewed token and cache befo
   assert.equal(req.session.msalTokenCache, 'serialized-msal-cache');
   assert.equal(saved, true);
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(res.body, { status: 'renewed', expiry: expiresOn.toISOString() });
+  assert.deepEqual(res.body, { status: 'renewed', expiry: expiresOn.toISOString(), absoluteExpiry: null });
 });
 
 test('restarts the configured test expiry after a successful renewal', async () => {
@@ -163,12 +163,13 @@ test('propagates unexpected renewal failures to the Express route error handler'
   assert.equal(req.session.securityToken.access_token, 'old-token');
 });
 
-test('does not impose a separate OPAL session deadline on renewal', async () => {
+test('caps renewal expiry at the original absolute session deadline', async () => {
   const req = createRequest({
     access_token: 'old-token',
     accountHomeId: 'account-id',
   });
   const res = createResponse();
+  req.session.absoluteExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
   const expiresOn = new Date(Date.now() + 60 * 60 * 1000);
   const msalInstance = {
     getTokenCache: () => ({
@@ -182,5 +183,27 @@ test('does not impose a separate OPAL session deadline on renewal', async () => 
 
   await ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
 
-  assert.deepEqual(res.body, { status: 'renewed', expiry: expiresOn.toISOString() });
+  assert.deepEqual(res.body, {
+    status: 'renewed',
+    expiry: req.session.absoluteExpiresAt,
+    absoluteExpiry: req.session.absoluteExpiresAt,
+  });
+});
+
+test('does not renew after the absolute session deadline', async () => {
+  const req = createRequest({ access_token: 'old-token', accountHomeId: 'account-id' });
+  req.session.absoluteExpiresAt = new Date(Date.now() - 1).toISOString();
+  const res = createResponse();
+  let acquireTokenSilentCalled = false;
+  const msalInstance = {
+    getTokenCache: () => ({ getAccountByHomeId: async () => ({ homeAccountId: 'account-id' }) }),
+    acquireTokenSilent: async () => {
+      acquireTokenSilentCalled = true;
+    },
+  };
+
+  await ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
+
+  assert.equal(acquireTokenSilentCalled, false);
+  assert.deepEqual(res.body, { status: 'session-expired' });
 });

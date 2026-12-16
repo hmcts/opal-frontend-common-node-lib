@@ -5,6 +5,8 @@ import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { getUserStateFromUserService } from '../services/opal-user-service.js';
 import RedisService from '../services/redis-service.js';
 import { Jwt } from '../utils/index.js';
+import isSessionExpired from '../session/session-expiry/is-session-expired.js';
+import ensureSessionDeadline from '../session/session-expiry/ensure-session-deadline.js';
 import {
   getCachedUserStateForAccessToken,
   USER_STATE_CACHE_FAILURE_MESSAGE,
@@ -83,7 +85,7 @@ export async function getUserState({
 
   const accessToken = getAccessToken(req);
 
-  if (!accessToken || Jwt.isJwtExpired(accessToken)) {
+  if (!accessToken || Jwt.isJwtExpired(accessToken) || isSessionExpired(ensureSessionDeadline(req.session))) {
     logger.warn('Unable to retrieve user state: missing or expired access token');
     res.sendStatus(401);
     return;
