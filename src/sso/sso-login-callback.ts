@@ -8,7 +8,7 @@ import ensureSessionDeadline from '../session/session-expiry/ensure-session-dead
 import { handleCheckUser } from '../services/opal-user-service.js';
 import OpalUserServiceConfiguration from '../interfaces/opal-user-service-config.js';
 import type UserStateConfiguration from '../interfaces/user-state-config.js';
-import * as appInsights from 'applicationinsights';
+import { getActiveOperationId } from '../app-insights/operation-id.js';
 
 const logger = Logger.getLogger('sso-login-callback');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -49,7 +49,7 @@ export default async function ssoLoginCallbackHandler({
   opalUserServiceUrl,
   userStateConfiguration,
 }: SsoLoginCallbackHandlerOptions): Promise<void> {
-  const operationId = appInsights.getCorrelationContext()?.operation?.id;
+  const operationId = getActiveOperationId();
 
   const internalServerErrorUrl = operationId
     ? `${frontendHostname}${internalServerErrorPath}?operationId=${encodeURIComponent(operationId)}`

@@ -2,57 +2,27 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AppInsights } from '../../dist/app-insights/index.js';
 
-test('configures Application Insights to propagate W3C trace context', () => {
-  const calls = [];
-  const configuration = {};
-  const fluentMethods = [
-    'setDistributedTracingMode',
-    'setAutoCollectRequests',
-    'setAutoCollectPerformance',
-    'setAutoCollectExceptions',
-    'setAutoCollectDependencies',
-    'setAutoCollectConsole',
-    'setAutoCollectPreAggregatedMetrics',
-    'setSendLiveMetrics',
-    'setInternalLogging',
-    'enableWebInstrumentation',
-  ];
-
-  for (const method of fluentMethods) {
-    configuration[method] = (...args) => {
-      calls.push([method, ...args]);
-      return configuration;
-    };
-  }
-  configuration.start = () => calls.push(['start']);
-
+test('rejects an unverified SDK without accessing its properties', (t) => {
+  const warning = t.mock.method(process, 'emitWarning', () => {});
   const sdk = {
-    DistributedTracingModes: { AI_AND_W3C: 1 },
-    defaultClient: {
-      context: {
-        tags: {},
-        keys: { cloudRole: 'ai.cloud.role' },
-      },
-      trackTrace: (telemetry) => calls.push(['trackTrace', telemetry]),
+    [Symbol.toStringTag]: 'Module',
+    get default() {
+      assert.fail('unverified namespace default accessed');
     },
-    setup: (connectionString) => {
-      calls.push(['setup', connectionString]);
-      return configuration;
+    get defaultClient() {
+      assert.fail('unverified client accessed');
+    },
+    get setup() {
+      assert.fail('unverified setup accessed');
     },
   };
 
-  const config = new AppInsights(sdk).enable(true, 'connection-string', 'opal-frontend');
-
-  assert.deepEqual(calls.slice(0, 2), [
-    ['setup', 'connection-string'],
-    ['setDistributedTracingMode', 1],
-  ]);
-  assert.deepEqual(calls.at(-2), ['start']);
-  assert.deepEqual(calls.at(-1), ['trackTrace', { message: 'App insights activated' }]);
-  assert.equal(sdk.defaultClient.context.tags['ai.cloud.role'], 'opal-frontend');
-  assert.deepEqual(config, {
-    enabled: true,
+  assert.deepEqual(new AppInsights(sdk).enable(true, 'connection-string', 'opal-frontend'), {
+    enabled: false,
     connectionString: 'connection-string',
     cloudRoleName: 'opal-frontend',
   });
+  assert.equal(warning.mock.callCount(), 1);
+  assert.match(warning.mock.calls[0].arguments[0], /Unable to verify the Application Insights v3 SDK/);
+  assert.deepEqual(warning.mock.calls[0].arguments[1], { code: 'OPAL_APPLICATION_INSIGHTS' });
 });

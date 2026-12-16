@@ -10,3 +10,9 @@ This file is the entrypoint. It stays brief and points to skills for detailed gu
 - Do not add secrets, tokens, or PII to code, logs, comments, or tests.
 - Keep public exports synchronized: update `package.json` exports, `src/index.ts`, and `tsconfig.json` paths when adding or removing modules.
 - Avoid breaking changes to exported APIs without a version bump and release notes.
+
+<!-- opal-superpowers-policy:start -->
+## Superpowers artifacts
+
+- Treat Superpowers design and implementation-plan artifacts as local-only. Keep them under ignored `docs/superpowers/` paths. Never stage, force-add, commit, or relocate them into a tracked path to bypass ignore rules unless the user explicitly requests it.
+<!-- opal-superpowers-policy:end -->
