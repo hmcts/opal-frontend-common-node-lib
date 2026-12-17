@@ -336,3 +336,37 @@ test('does not recreate a session logged out while MSAL renewal is pending', asy
   assert.deepEqual(res.body, { status: 'session-expired' });
   assert.equal(save.mock.callCount(), 0);
 });
+
+test('concurrent renewals return the winning token expiry without overwriting it', async () => {
+  const token = { access_token: 'old-token', accountHomeId: 'account-id' };
+  const first = createRequest(token);
+  const second = { ...first, session: { ...first.session } };
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const firstExpiry = new Date(Date.now() + 60_000);
+  const firstResponse = createResponse();
+  const secondResponse = createResponse();
+  const pending = ssoSilentRenew({
+    req: second,
+    res: secondResponse,
+    clientId: 'client-id',
+    msalInstance: createRenewalClient(() => {
+      started.resolve();
+      return finish.promise;
+    }),
+  });
+  await started.promise;
+
+  await ssoSilentRenew({
+    req: first,
+    res: firstResponse,
+    clientId: 'client-id',
+    msalInstance: createRenewalClient(async () => ({ accessToken: 'winning-token', expiresOn: firstExpiry })),
+  });
+  finish.resolve({ accessToken: 'losing-token', expiresOn: new Date(Date.now() + 120_000) });
+  await pending;
+
+  assert.deepEqual(secondResponse.body, firstResponse.body);
+  assert.equal(secondResponse.body.expiry, firstExpiry.toISOString());
+  assert.equal(first.session.securityToken.access_token, 'winning-token');
+});

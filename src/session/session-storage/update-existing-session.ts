@@ -1,3 +1,5 @@
+import { context } from '@opentelemetry/api';
+import { suppressTracing } from '@opentelemetry/core';
 import { RedisStore } from 'connect-redis';
 import type { SessionData, Store } from 'express-session';
 
@@ -20,6 +22,30 @@ export async function withSessionWrite<T>(store: Store, id: string, action: () =
   }
 }
 
+export function serializeSessionTouches(store: Store): void {
+  if (!store.touch) return;
+
+  // The file-store callback reports asynchronous I/O errors.
+  const touch = store.touch.bind(store) as (
+    id: string,
+    data: SessionData,
+    callback: (error?: NodeJS.ErrnoException) => void,
+  ) => void;
+  store.touch = (id, data, callback?: (error?: unknown) => void) => {
+    void withSessionWrite(
+      store,
+      id,
+      () =>
+        new Promise<void>((resolve, reject) => {
+          touch(id, data, (error) => (error && error.code !== 'ENOENT' ? reject(error) : resolve()));
+        }),
+    ).then(
+      () => callback?.(),
+      (error) => callback?.(error),
+    );
+  };
+}
+
 const replaceExistingSession = `
 local current = redis.call('GET', KEYS[1])
 if not current then return 0 end
@@ -35,17 +61,22 @@ export default async function updateExistingSession(
 ): Promise<boolean> {
   if (store instanceof RedisStore) {
     const key = store.prefix + id;
-    const raw = await store.client.get(key);
-    if (raw === null) return false;
-    const updated = update(await store.serializer.parse(raw));
-    if (!updated) return false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const raw = await store.client.get(key);
+      if (raw === null) return false;
+      const updated = update(await store.serializer.parse(raw));
+      if (!updated) return false;
 
-    const result = await store.client.eval(replaceExistingSession, {
-      keys: [key],
-      arguments: [raw, store.serializer.stringify(updated)],
-    });
-    if (result === -1) throw new Error('Session changed during silent renewal');
-    return result === 1;
+      // EVAL arguments contain the previous and renewed MSAL caches.
+      const result = await context.with(suppressTracing(context.active()), () =>
+        store.client.eval(replaceExistingSession, {
+          keys: [key],
+          arguments: [raw, store.serializer.stringify(updated)],
+        }),
+      );
+      if (result !== -1) return result === 1;
+    }
+    throw new Error('Session changed repeatedly during conditional update');
   }
 
   return withSessionWrite(store, id, async () => {

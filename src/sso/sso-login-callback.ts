@@ -126,6 +126,7 @@ export default async function ssoLoginCallbackHandler({
     };
 
     req.session.securityToken = securityToken;
+    delete req.session.renewedAccessTokenExpiry;
     if (isSessionExpired(req.session.absoluteExpiresAt)) delete req.session.absoluteExpiresAt;
     ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
     delete req.session.testExpiry;

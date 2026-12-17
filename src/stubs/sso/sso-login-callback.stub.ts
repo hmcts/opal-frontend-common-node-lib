@@ -59,6 +59,7 @@ export default async function ssoLoginCallback(
 
     // Persist only what we need for subsequent calls
     req.session.securityToken = { user_state: undefined, access_token };
+    delete req.session.renewedAccessTokenExpiry;
     if (isSessionExpired(req.session.absoluteExpiresAt)) delete req.session.absoluteExpiresAt;
     ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
 

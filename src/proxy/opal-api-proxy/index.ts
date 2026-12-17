@@ -3,14 +3,14 @@ import { createProxyMiddleware, responseInterceptor } from 'http-proxy-middlewar
 import { Logger } from '@hmcts/nodejs-logging';
 import { Socket } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-
-const logger = Logger.getLogger('opalApiProxy');
 import { rawJson, verifyContentDigest } from '../middlewares/digest-verify.middleware.js';
 import { verifyResponseDigest } from '../utils/response-digest.js';
 import { resolveOperationId } from '../utils/operation-id.js';
 import isSessionExpired from '../../session/session-expiry/is-session-expired.js';
-import ensureSessionDeadline from '../../session/session-expiry/ensure-session-deadline.js';
+import readSessionTiming from '../../session/session-expiry/read-session-timing.js';
 import { DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS } from '../../session/session-expiry/session-lifetime.js';
+
+const logger = Logger.getLogger('opalApiProxy');
 
 type ProxyErrorResponse = {
   title: string;
@@ -359,12 +359,13 @@ const opalApiProxy = (
   const router = Router();
 
   router.use(rawJson());
-  router.use((req, res, next) => {
-    const proxyRequest = req as ProxyRequest;
-    const absoluteExpiresAt = ensureSessionDeadline(proxyRequest.session ?? {}, maxSessionLifetimeInMilliseconds);
-    if (proxyRequest.session?.securityToken?.access_token && isSessionExpired(absoluteExpiresAt)) {
-      res.status(401).json({ status: 'session-expired' });
-      return;
+  router.use(async (req, res, next) => {
+    if (req.session?.securityToken?.access_token) {
+      const session = await readSessionTiming(req, maxSessionLifetimeInMilliseconds);
+      if (!session || isSessionExpired(session.absoluteExpiresAt)) {
+        res.status(401).json({ status: 'session-expired' });
+        return;
+      }
     }
     next();
   });

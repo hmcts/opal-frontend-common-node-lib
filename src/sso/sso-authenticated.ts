@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { Jwt } from '../utils/index.js';
 import isSessionExpired from '../session/session-expiry/is-session-expired.js';
-import ensureSessionDeadline from '../session/session-expiry/ensure-session-deadline.js';
+import readSessionTiming from '../session/session-expiry/read-session-timing.js';
 
 /**
  * Express handler that verifies whether the current session has a valid (non-expired) access token.
@@ -28,7 +28,7 @@ import ensureSessionDeadline from '../session/session-expiry/ensure-session-dead
  *
  * @see Jwt.isJwtExpired
  */
-const ssoAuthenticatedHandler = (req: Request, res: Response, maxSessionLifetimeInMilliseconds?: number) => {
+const ssoAuthenticatedHandler = async (req: Request, res: Response, maxSessionLifetimeInMilliseconds?: number) => {
   const accessToken = req.session.securityToken?.access_token;
 
   // Don't allow caching of this endpoint
@@ -37,12 +37,17 @@ const ssoAuthenticatedHandler = (req: Request, res: Response, maxSessionLifetime
   if (
     !accessToken ||
     Jwt.isJwtExpired(accessToken) ||
-    isSessionExpired(ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds))
+    !(await hasActiveSession(req, maxSessionLifetimeInMilliseconds))
   ) {
     res.status(401).send(false);
   } else {
     res.status(200).send(true);
   }
 };
+
+async function hasActiveSession(req: Request, lifetime?: number): Promise<boolean> {
+  const session = await readSessionTiming(req, lifetime);
+  return !!session && !isSessionExpired(session.absoluteExpiresAt);
+}
 
 export default ssoAuthenticatedHandler;

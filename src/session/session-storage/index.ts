@@ -6,7 +6,9 @@ import { Application } from 'express';
 import session from 'express-session';
 import { createClient } from 'redis';
 import FileStoreFactory from 'session-file-store';
-import { REDIS_CLIENT_APP_LOCAL_KEY } from '../../constants/redis-client-app-local-key.js';
+import { REDIS_CLIENT_APP_LOCAL_KEY } from '@hmcts/opal-frontend-common-node';
+
+import { serializeSessionTouches } from './update-existing-session.js';
 
 const FileStore = FileStoreFactory(session);
 const logger = Logger.getLogger('session-storage');
@@ -42,7 +44,9 @@ export default class SessionStorage {
       return new RedisStore({ client });
     }
 
-    return new FileStore({ path: '/tmp' });
+    const store = new FileStore({ path: '/tmp' });
+    serializeSessionTouches(store);
+    return store;
   }
   public enableFor(app: Application, sessionStorage: SessionStorageConfiguration): void {
     app.use(cookieParser(sessionStorage.secret));

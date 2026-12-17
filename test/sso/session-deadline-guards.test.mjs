@@ -8,7 +8,7 @@ const createAccessToken = (expiresAt) => {
   return `header.${payload}.signature`;
 };
 
-test('authenticated check rejects an expired access token', () => {
+test('authenticated check rejects an expired access token', async () => {
   const req = {
     session: {
       securityToken: {
@@ -34,14 +34,14 @@ test('authenticated check rejects an expired access token', () => {
     },
   };
 
-  ssoAuthenticated(req, res);
+  await ssoAuthenticated(req, res);
 
   assert.equal(res.statusCode, 401);
   assert.equal(res.body, false);
   assert.equal(res.headers['Cache-Control'], 'no-store, must-revalidate');
 });
 
-test('authenticated check rejects a token after the absolute session deadline', () => {
+test('authenticated check rejects a token after the absolute session deadline', async () => {
   const req = {
     session: {
       securityToken: {
@@ -68,7 +68,7 @@ test('authenticated check rejects a token after the absolute session deadline', 
     },
   };
 
-  ssoAuthenticated(req, res);
+  await ssoAuthenticated(req, res);
 
   assert.equal(res.statusCode, 401);
   assert.equal(res.body, false);
@@ -109,7 +109,7 @@ test('user-state handler rejects a request with an expired access token', async 
   assert.equal(res.headers['Cache-Control'], 'no-store, must-revalidate');
 });
 
-test('authentication status accepts a valid access token before the deadline', (t) => {
+test('authentication status accepts a valid access token before the deadline', async (t) => {
   const res = {
     header: t.mock.fn(),
     status: t.mock.fn(() => res),
@@ -122,7 +122,7 @@ test('authentication status accepts a valid access token before the deadline', (
     },
   };
 
-  ssoAuthenticated(req, res);
+  await ssoAuthenticated(req, res);
 
   assert.deepEqual(
     res.status.mock.calls.map(({ arguments: args }) => args),

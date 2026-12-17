@@ -6,6 +6,7 @@ declare module 'express-session' {
     securityToken: SecurityToken | undefined;
     msalTokenCache?: string;
     testExpiry?: string;
+    renewedAccessTokenExpiry?: string;
     absoluteExpiresAt?: string;
   }
 }

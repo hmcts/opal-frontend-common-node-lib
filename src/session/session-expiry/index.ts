@@ -1,10 +1,10 @@
 import { Request, Response } from 'express';
 import { DateTime } from 'luxon';
 import { Jwt } from '../../utils/index.js';
-import ensureSessionDeadline from './ensure-session-deadline.js';
+import readSessionTiming from './read-session-timing.js';
 import { DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS } from './session-lifetime.js';
 
-const sessionExpiry = (
+const sessionExpiry = async (
   req: Request,
   res: Response,
   testMode: boolean,
@@ -12,20 +12,13 @@ const sessionExpiry = (
   warningThresholdInMilliseconds: number,
   maxSessionLifetimeInMilliseconds = DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS,
 ) => {
-  const accessToken = req.session.securityToken?.access_token;
-  const absoluteExpiresAt = ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
+  const session = await readSessionTiming(req, maxSessionLifetimeInMilliseconds, testMode, expiryTimeInMilliseconds);
+  const accessToken = session?.securityToken?.access_token;
+  const absoluteExpiresAt = session?.absoluteExpiresAt;
   if (accessToken) {
     const payload = Jwt.parseJwt(accessToken);
-    let tokenExpiry: DateTime;
-    if (testMode) {
-      tokenExpiry = req.session.testExpiry
-        ? DateTime.fromISO(req.session.testExpiry)
-        : DateTime.now().plus({ milliseconds: expiryTimeInMilliseconds });
-      req.session.testExpiry = tokenExpiry.toISO() ?? undefined;
-    } else {
-      tokenExpiry = DateTime.fromMillis(payload.exp * 1000);
-      delete req.session.testExpiry;
-    }
+    let tokenExpiry =
+      testMode && session.testExpiry ? DateTime.fromISO(session.testExpiry) : DateTime.fromMillis(payload.exp * 1000);
     const absoluteExpiry = absoluteExpiresAt ? DateTime.fromISO(absoluteExpiresAt) : null;
     if (absoluteExpiry?.isValid && absoluteExpiry < tokenExpiry) {
       tokenExpiry = absoluteExpiry;

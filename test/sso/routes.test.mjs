@@ -50,7 +50,7 @@ function createResponse(t) {
   return res;
 }
 
-test('passes the configured lifetime and warning threshold to the session expiry route', (t) => {
+test('passes the configured lifetime and warning threshold to the session expiry route', async (t) => {
   const now = Date.parse('2030-01-01T00:00:00Z');
   t.mock.method(Date, 'now', () => now);
   const { get, options } = setupRoutes(true);
@@ -60,7 +60,7 @@ test('passes the configured lifetime and warning threshold to the session expiry
   const req = { session: { securityToken } };
   const res = createResponse(t);
 
-  get.get('/session/expiry')(req, res);
+  await get.get('/session/expiry')(req, res);
 
   const [body] = res.send.mock.calls[0].arguments;
   assert.equal(Date.parse(body.expiry), now + 30_000);
@@ -138,14 +138,14 @@ test('authentication and user-state routes initialize older sessions with the co
   }
 });
 
-test('stub authentication rejects a live access token after the session deadline', (t) => {
+test('stub authentication rejects a live access token after the session deadline', async (t) => {
   const now = Date.parse('2030-01-01T00:00:00Z');
   t.mock.method(Date, 'now', () => now);
   const payload = Buffer.from(JSON.stringify({ exp: (now + 60_000) / 1000 })).toString('base64url');
   const { get, options } = setupRoutes(false);
   new Routes().enableFor(options);
   const res = createResponse(t);
-  get.get('/sso/authenticated')(
+  await get.get('/sso/authenticated')(
     {
       session: {
         securityToken: { access_token: `header.${payload}.signature` },

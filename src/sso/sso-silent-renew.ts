@@ -82,37 +82,44 @@ export default async function ssoSilentRenew({
   }
 
   const renewedAccessToken = tokenResponse.accessToken;
-  let expiry = testMode
-    ? new Date(Date.now() + expiryTimeInMilliseconds).toISOString()
-    : tokenResponse.expiresOn.toISOString();
+  const tokenExpiry = tokenResponse.expiresOn.toISOString();
+  const simulatedExpiry = testMode ? new Date(Date.now() + expiryTimeInMilliseconds).toISOString() : undefined;
   const msalTokenCache = msalInstance.getTokenCache().serialize();
-  let savedDeadline = absoluteExpiresAt;
+  type RenewalResult = { status: 'renewed'; expiry: string; absoluteExpiry: string | null };
+  let result: RenewalResult | undefined;
+  let alreadyRenewed: RenewalResult | undefined;
 
   const updated = await updateExistingSession(req.sessionStore, req.sessionID, (current) => {
     const currentToken = current.securityToken;
-    if (!currentToken) return undefined;
-    if (currentToken.access_token !== securityToken.access_token || currentToken.accountHomeId !== accountHomeId) {
-      throw new Error('Session credentials changed during silent renewal');
+    if (!currentToken || currentToken.accountHomeId !== accountHomeId) return undefined;
+
+    const deadline = current.absoluteExpiresAt ?? absoluteExpiresAt;
+    if (isSessionExpired(deadline)) return undefined;
+
+    const renewalResult = (expiry: string): RenewalResult => ({
+      status: 'renewed',
+      expiry: deadline && Date.parse(deadline) < Date.parse(expiry) ? deadline : expiry,
+      absoluteExpiry: deadline ?? null,
+    });
+
+    if (currentToken.access_token !== securityToken.access_token || current.msalTokenCache !== session.msalTokenCache) {
+      const currentExpiry = (testMode ? current.testExpiry : undefined) ?? current.renewedAccessTokenExpiry;
+      if (currentExpiry && Date.parse(currentExpiry) > Date.now()) alreadyRenewed = renewalResult(currentExpiry);
+      return undefined;
     }
 
-    savedDeadline = current.absoluteExpiresAt ?? absoluteExpiresAt;
-    if (isSessionExpired(savedDeadline)) return undefined;
-    if (savedDeadline && Date.parse(savedDeadline) < Date.parse(expiry)) expiry = savedDeadline;
-
-    current.absoluteExpiresAt = savedDeadline;
+    result = renewalResult(simulatedExpiry ?? tokenExpiry);
+    current.absoluteExpiresAt = deadline;
     current.securityToken = { ...currentToken, access_token: renewedAccessToken };
     current.msalTokenCache = msalTokenCache;
+    current.renewedAccessTokenExpiry = tokenExpiry;
     if (testMode) {
-      current.testExpiry = expiry;
+      current.testExpiry = result.expiry;
     } else {
       delete current.testExpiry;
     }
     return current;
   });
 
-  if (!updated) {
-    res.status(200).json({ status: 'session-expired' });
-    return;
-  }
-  res.status(200).json({ status: 'renewed', expiry, absoluteExpiry: savedDeadline ?? null });
+  res.status(200).json((updated ? result : alreadyRenewed) ?? { status: 'session-expired' });
 }
