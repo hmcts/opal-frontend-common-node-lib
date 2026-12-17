@@ -14,6 +14,7 @@ import ensureSessionDeadline from '../session/session-expiry/ensure-session-dead
  *
  * @param req - Express Request; expected to contain `session.securityToken?.access_token` (string).
  * @param res - Express Response used to set headers, status code, and send a boolean result.
+ * @param maxSessionLifetimeInMilliseconds - Configured lifetime used if the session has no deadline.
  * @returns void
  *
  * @remarks
@@ -27,13 +28,17 @@ import ensureSessionDeadline from '../session/session-expiry/ensure-session-dead
  *
  * @see Jwt.isJwtExpired
  */
-const ssoAuthenticatedHandler = (req: Request, res: Response) => {
+const ssoAuthenticatedHandler = (req: Request, res: Response, maxSessionLifetimeInMilliseconds?: number) => {
   const accessToken = req.session.securityToken?.access_token;
 
   // Don't allow caching of this endpoint
   res.header('Cache-Control', 'no-store, must-revalidate');
 
-  if (!accessToken || Jwt.isJwtExpired(accessToken) || isSessionExpired(ensureSessionDeadline(req.session))) {
+  if (
+    !accessToken ||
+    Jwt.isJwtExpired(accessToken) ||
+    isSessionExpired(ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds))
+  ) {
     res.status(401).send(false);
   } else {
     res.status(200).send(true);

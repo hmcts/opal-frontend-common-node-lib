@@ -37,6 +37,7 @@ function createSsoOptions(t) {
 test('SSO login saves the account, cache and configured deadline before redirecting', async (t) => {
   t.mock.method(Date, 'now', () => now);
   const options = createSsoOptions(t);
+  options.req.session.absoluteExpiresAt = new Date(now - 1).toISOString();
   const lookup = t.mock.method(axios, 'get', async () => ({ status: 200, data: {}, headers: {} }));
 
   await ssoLoginCallback(options);
@@ -75,7 +76,10 @@ for (const [description, data, lifetime] of [
     t.mock.method(axios, 'get', async () => ({ data }));
     const req = {
       query: { email: 'fixture@example.invalid' },
-      session: { save: t.mock.fn((callback) => callback()) },
+      session: {
+        absoluteExpiresAt: new Date(now - 1).toISOString(),
+        save: t.mock.fn((callback) => callback()),
+      },
     };
     const res = { redirect: t.mock.fn() };
     const next = t.mock.fn();

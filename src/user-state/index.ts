@@ -28,6 +28,7 @@ export interface UserStateHandlerOptions {
   res: Response;
   userStateConfiguration: UserStateConfiguration;
   redisService?: RedisService;
+  maxSessionLifetimeInMilliseconds?: number;
 }
 
 function getAccessToken(req: Request): string | null {
@@ -78,6 +79,7 @@ export async function getUserState({
   res,
   userStateConfiguration,
   redisService: configuredRedisService,
+  maxSessionLifetimeInMilliseconds,
 }: UserStateHandlerOptions): Promise<void> {
   const redisService = configuredRedisService ?? new RedisService();
 
@@ -85,7 +87,11 @@ export async function getUserState({
 
   const accessToken = getAccessToken(req);
 
-  if (!accessToken || Jwt.isJwtExpired(accessToken) || isSessionExpired(ensureSessionDeadline(req.session))) {
+  if (
+    !accessToken ||
+    Jwt.isJwtExpired(accessToken) ||
+    isSessionExpired(ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds))
+  ) {
     logger.warn('Unable to retrieve user state: missing or expired access token');
     res.sendStatus(401);
     return;

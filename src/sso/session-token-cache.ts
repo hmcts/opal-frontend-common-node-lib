@@ -1,7 +1,10 @@
 import type { ConfidentialClientApplication } from '@azure/msal-node';
 import type { Request } from 'express';
 
-export function restoreSessionTokenCache(req: Request, msalInstance: ConfidentialClientApplication): void {
+export function restoreSessionTokenCache(
+  req: Pick<Request, 'session'>,
+  msalInstance: ConfidentialClientApplication,
+): void {
   if (req.session.msalTokenCache) {
     msalInstance.getTokenCache().deserialize(req.session.msalTokenCache);
   }

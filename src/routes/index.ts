@@ -1,10 +1,11 @@
+import type { NextFunction, Request, Response } from 'express';
 import { Application } from 'express';
 import bodyParser from 'body-parser';
-import type { NextFunction, Request, Response } from 'express';
-import { ssoAuthenticated, ssoLogin, ssoLoginCallback } from '../sso/index.js';
+import { ssoLogin, ssoLoginCallback } from '../sso/index.js';
+import ssoAuthenticated from '../sso/sso-authenticated.js';
 import createMsalInstance from '../sso/sso-configuration.js';
 import ssoLogout from '../sso/sso-logout.js';
-import { ssoAuthenticatedStub, ssoLogoutCallbackStub, ssoLoginStub, ssoLoginCallbackStub } from '../stubs/sso/index.js';
+import { ssoLoginCallbackStub, ssoLoginStub, ssoLogoutCallbackStub } from '../stubs/sso/index.js';
 import sessionExpiry from '../session/session-expiry/index.js';
 import ExpiryConfiguration from '../interfaces/session-expiry-config.js';
 import RoutesConfiguration from '../interfaces/routes-config.js';
@@ -52,7 +53,7 @@ export class Routes {
       throw new Error('Missing essential SSO configuration fields: clientId, clientSecret, or tenantId');
     }
 
-    const createSessionMsalInstance = (req: Request) => {
+    const createMsalInstanceForSession = (session: Request['session']) => {
       const confidentialClient = createMsalInstance(
         routesConfiguration.clientId,
         routesConfiguration.clientSecret,
@@ -60,7 +61,7 @@ export class Routes {
         routesConfiguration.microsoftUrl,
       );
 
-      restoreSessionTokenCache(req, confidentialClient);
+      restoreSessionTokenCache({ session }, confidentialClient);
 
       return confidentialClient;
     };
@@ -70,7 +71,7 @@ export class Routes {
       ssoLogin(
         res,
         next,
-        createSessionMsalInstance(req),
+        createMsalInstanceForSession(req.session),
         routesConfiguration.frontendHostname,
         ssoConfiguration.loginCallback,
       ),
@@ -81,7 +82,7 @@ export class Routes {
       ssoLoginCallback({
         req,
         res,
-        msalInstance: createSessionMsalInstance(req),
+        msalInstance: createMsalInstanceForSession(req.session),
         ssoLoginCallback: ssoConfiguration.loginCallback,
         frontendHostname: routesConfiguration.frontendHostname,
         internalServerErrorPath: routesConfiguration.internalServerErrorPath,
@@ -108,15 +109,22 @@ export class Routes {
     );
 
     // AUTHENTICATED
-    app.get(ssoConfiguration.authenticated, (req: Request, res: Response) => ssoAuthenticated(req, res));
+    app.get(ssoConfiguration.authenticated, (req: Request, res: Response) =>
+      ssoAuthenticated(req, res, expiryConfiguration.maxSessionLifetimeInMilliseconds),
+    );
 
     // MSAL uses the token cache persisted in the user's server-side session for silent renewal.
     app.post('/sso/silent-renew', async (req: Request, res: Response, next: NextFunction) => {
       try {
+        const session = req.session;
+        // Renewal writes conditionally to the store. Suppress Express auto-save and rolling cookies.
+        Reflect.deleteProperty(req, 'session');
+        const msalInstance = createMsalInstanceForSession(session);
         await ssoSilentRenew({
           req,
+          session,
           res,
-          msalInstance: createSessionMsalInstance(req),
+          msalInstance,
           clientId: routesConfiguration.clientId,
           testMode: expiryConfiguration.testMode,
           expiryTimeInMilliseconds: expiryConfiguration.expiryTimeInMilliseconds,
@@ -154,7 +162,9 @@ export class Routes {
     );
 
     // AUTHENTICATED
-    app.get(ssoConfiguration.authenticated, (req: Request, res: Response) => ssoAuthenticatedStub(req, res));
+    app.get(ssoConfiguration.authenticated, (req: Request, res: Response) =>
+      ssoAuthenticated(req, res, expiryConfiguration.maxSessionLifetimeInMilliseconds),
+    );
   }
 
   private setupUserStateRoute(
@@ -162,6 +172,7 @@ export class Routes {
     userStateConfiguration: UserStateConfiguration,
     opalUserServiceConfig: OpalUserServiceConfig,
     opalUserServiceUrl: string,
+    maxSessionLifetimeInMilliseconds?: number,
   ): void {
     app.get(userStateConfiguration.routePath, (req: Request, res: Response) =>
       getUserState({
@@ -171,6 +182,7 @@ export class Routes {
         req,
         res,
         userStateConfiguration,
+        maxSessionLifetimeInMilliseconds,
       }),
     );
   }
@@ -206,7 +218,13 @@ export class Routes {
       this.setupStubRoutes(app, ssoConfiguration, routesConfiguration, expiryConfiguration, opalUserServiceUrl);
     }
 
-    this.setupUserStateRoute(app, userStateConfiguration, opalUserServiceConfig, opalUserServiceUrl);
+    this.setupUserStateRoute(
+      app,
+      userStateConfiguration,
+      opalUserServiceConfig,
+      opalUserServiceUrl,
+      expiryConfiguration.maxSessionLifetimeInMilliseconds,
+    );
 
     app.get(sessionConfiguration.sessionExpiryUrl, (req: Request, res: Response) =>
       sessionExpiry(

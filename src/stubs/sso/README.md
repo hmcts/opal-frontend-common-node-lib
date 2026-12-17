@@ -12,9 +12,6 @@ They simulate the behaviour of the real SSO endpoints without relying on Azure A
   Simulates the IdP login callback. Calls the `opal-user-service` testing-support endpoint to mint a token for the supplied email.  
   Stores the token in the session and redirects to `/`.
 
-- **sso-authenticated.stub.ts**  
-  Stubbed `/sso/authenticated` endpoint. Checks only for the presence of a valid, non-expired access token in the session.
-
 - **sso-logout.stub.ts**  
   Stubbed `/sso/logout` endpoint. Returns `true` if a valid token exists in the session, `false` otherwise.
 
@@ -23,6 +20,8 @@ They simulate the behaviour of the real SSO endpoints without relying on Azure A
 
 ## Notes
 
-- These stubs are for **non-production use only**.  
-- They allow frontend apps to integrate against a simulated SSO flow when Azure AD is not available.  
+- The `/sso/authenticated` route uses the shared SSO handler to check the access token and session deadline.
+
+- These stubs are for **non-production use only**.
+- They allow frontend apps to integrate against a simulated SSO flow when Azure AD is not available.
 - The access token minted via testing-support can then be used to fetch user state from the `opal-user-service`.

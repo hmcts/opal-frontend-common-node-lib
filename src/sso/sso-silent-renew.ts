@@ -1,8 +1,7 @@
 import { AuthenticationResult, ConfidentialClientApplication, InteractionRequiredAuthError } from '@azure/msal-node';
 import { Request, Response } from 'express';
-import 'express-session';
 import { Logger } from '@hmcts/nodejs-logging';
-import { persistSessionTokenCache } from './session-token-cache.js';
+import updateExistingSession from '../session/session-storage/update-existing-session.js';
 import isSessionExpired from '../session/session-expiry/is-session-expired.js';
 import ensureSessionDeadline from '../session/session-expiry/ensure-session-deadline.js';
 import { DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS } from '../session/session-expiry/session-lifetime.js';
@@ -11,6 +10,7 @@ const logger = Logger.getLogger('sso-silent-renew');
 
 export interface SsoSilentRenewOptions {
   req: Request;
+  session?: Request['session'];
   res: Response;
   msalInstance: ConfidentialClientApplication;
   clientId: string;
@@ -24,6 +24,7 @@ export interface SsoSilentRenewOptions {
  */
 export default async function ssoSilentRenew({
   req,
+  session = req.session,
   res,
   msalInstance,
   clientId,
@@ -33,13 +34,13 @@ export default async function ssoSilentRenew({
 }: SsoSilentRenewOptions): Promise<void> {
   res.setHeader('Cache-Control', 'no-store');
 
-  const absoluteExpiresAt = ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
+  const absoluteExpiresAt = ensureSessionDeadline({ ...session }, maxSessionLifetimeInMilliseconds);
   if (isSessionExpired(absoluteExpiresAt)) {
     res.status(200).json({ status: 'session-expired' });
     return;
   }
 
-  const securityToken = req.session.securityToken;
+  const securityToken = session.securityToken;
   const accountHomeId = securityToken?.accountHomeId;
 
   if (!securityToken || !accountHomeId) {
@@ -80,26 +81,38 @@ export default async function ssoSilentRenew({
     return;
   }
 
-  req.session.securityToken = {
-    ...securityToken,
-    access_token: tokenResponse.accessToken,
-  };
+  const renewedAccessToken = tokenResponse.accessToken;
   let expiry = testMode
     ? new Date(Date.now() + expiryTimeInMilliseconds).toISOString()
     : tokenResponse.expiresOn.toISOString();
-  if (absoluteExpiresAt && Date.parse(absoluteExpiresAt) < Date.parse(expiry)) {
-    expiry = absoluteExpiresAt;
-  }
-  if (testMode) {
-    req.session.testExpiry = expiry;
-  } else {
-    delete req.session.testExpiry;
-  }
-  persistSessionTokenCache(req, msalInstance);
+  const msalTokenCache = msalInstance.getTokenCache().serialize();
+  let savedDeadline = absoluteExpiresAt;
 
-  await new Promise<void>((resolve, reject) => {
-    req.session.save((error) => (error ? reject(error) : resolve()));
+  const updated = await updateExistingSession(req.sessionStore, req.sessionID, (current) => {
+    const currentToken = current.securityToken;
+    if (!currentToken) return undefined;
+    if (currentToken.access_token !== securityToken.access_token || currentToken.accountHomeId !== accountHomeId) {
+      throw new Error('Session credentials changed during silent renewal');
+    }
+
+    savedDeadline = current.absoluteExpiresAt ?? absoluteExpiresAt;
+    if (isSessionExpired(savedDeadline)) return undefined;
+    if (savedDeadline && Date.parse(savedDeadline) < Date.parse(expiry)) expiry = savedDeadline;
+
+    current.absoluteExpiresAt = savedDeadline;
+    current.securityToken = { ...currentToken, access_token: renewedAccessToken };
+    current.msalTokenCache = msalTokenCache;
+    if (testMode) {
+      current.testExpiry = expiry;
+    } else {
+      delete current.testExpiry;
+    }
+    return current;
   });
 
-  res.status(200).json({ status: 'renewed', expiry, absoluteExpiry: absoluteExpiresAt ?? null });
+  if (!updated) {
+    res.status(200).json({ status: 'session-expired' });
+    return;
+  }
+  res.status(200).json({ status: 'renewed', expiry, absoluteExpiry: savedDeadline ?? null });
 }

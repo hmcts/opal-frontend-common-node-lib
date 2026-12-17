@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { InteractionRequiredAuthError } from '@azure/msal-node';
+import ssoLogoutCallback from '../../dist/sso/sso-logout-callback.js';
 import ssoSilentRenew from '../../dist/sso/sso-silent-renew.js';
 
 const createResponse = () => ({
@@ -20,14 +21,38 @@ const createResponse = () => ({
   },
 });
 
-const createRequest = (securityToken) => ({
-  session: {
+const createRequest = (securityToken) => {
+  const session = {
     securityToken,
     save(callback) {
       callback();
     },
-  },
-});
+    destroy(callback) {
+      stored = false;
+      callback();
+    },
+  };
+  let stored = true;
+  return {
+    session,
+    sessionID: 'session-fixture',
+    sessionStore: {
+      get(_id, callback) {
+        callback(null, stored ? { ...session } : null);
+      },
+      set(_id, data, callback) {
+        session.save((error) => {
+          if (!error) {
+            delete session.testExpiry;
+            Object.assign(session, data);
+            stored = true;
+          }
+          callback(error);
+        });
+      },
+    },
+  };
+};
 
 test('returns interaction-required when the session has no MSAL account id', async () => {
   const req = createRequest({
@@ -285,4 +310,29 @@ test('does not return a successful renewal if saving the session fails', async (
 
   await assert.rejects(ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' }), saveError);
   assert.equal(res.body, undefined);
+});
+
+test('does not recreate a session logged out while MSAL renewal is pending', async (t) => {
+  const req = createRequest({ access_token: 'old-token', accountHomeId: 'account-id' });
+  const finish = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const res = createResponse();
+  const msalInstance = createRenewalClient(() => {
+    started.resolve();
+    return finish.promise;
+  });
+  const save = t.mock.method(req.sessionStore, 'set');
+  const logoutResponse = { clearCookie: t.mock.fn(), redirect: t.mock.fn() };
+  const next = t.mock.fn();
+  const renewal = ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
+  await started.promise;
+
+  await ssoLogoutCallback(req, logoutResponse, next, 'opal-session');
+  finish.resolve({ accessToken: 'new-token', expiresOn: new Date(Date.now() + 60_000) });
+  await renewal;
+
+  assert.equal(next.mock.callCount(), 0);
+  assert.deepEqual(logoutResponse.clearCookie.mock.calls[0].arguments, ['opal-session']);
+  assert.deepEqual(res.body, { status: 'session-expired' });
+  assert.equal(save.mock.callCount(), 0);
 });

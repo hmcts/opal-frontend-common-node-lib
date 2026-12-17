@@ -4,6 +4,7 @@ import 'express-session';
 import { SecurityToken } from '../interfaces/index.js';
 import { Logger } from '@hmcts/nodejs-logging';
 import { persistSessionTokenCache } from './session-token-cache.js';
+import isSessionExpired from '../session/session-expiry/is-session-expired.js';
 import ensureSessionDeadline from '../session/session-expiry/ensure-session-deadline.js';
 import { handleCheckUser } from '../services/opal-user-service.js';
 import OpalUserServiceConfiguration from '../interfaces/opal-user-service-config.js';
@@ -125,6 +126,7 @@ export default async function ssoLoginCallbackHandler({
     };
 
     req.session.securityToken = securityToken;
+    if (isSessionExpired(req.session.absoluteExpiresAt)) delete req.session.absoluteExpiresAt;
     ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
     delete req.session.testExpiry;
     persistSessionTokenCache(req, msalInstance);

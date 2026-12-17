@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from 'express';
 import { Logger } from '@hmcts/nodejs-logging';
 import axios from 'axios';
+import isSessionExpired from '../../session/session-expiry/is-session-expired.js';
 import ensureSessionDeadline from '../../session/session-expiry/ensure-session-deadline.js';
 import { DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS } from '../../session/session-expiry/session-lifetime.js';
 
@@ -58,6 +59,7 @@ export default async function ssoLoginCallback(
 
     // Persist only what we need for subsequent calls
     req.session.securityToken = { user_state: undefined, access_token };
+    if (isSessionExpired(req.session.absoluteExpiresAt)) delete req.session.absoluteExpiresAt;
     ensureSessionDeadline(req.session, maxSessionLifetimeInMilliseconds);
 
     req.session.save((err) => {
