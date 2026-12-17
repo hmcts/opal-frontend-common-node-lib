@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from 'express';
 import { Logger } from '@hmcts/nodejs-logging';
 import type UserStateConfiguration from '../interfaces/user-state-config.js';
+import { withSessionWrite } from '../session/session-storage/update-existing-session.js';
 import RedisService from '../services/redis-service.js';
 
 const logger = Logger.getLogger('sso-logout-callback');
@@ -71,15 +72,18 @@ export default async function handleLogoutCallback(
     logger.error('Unable to clear user state cache during logout', error);
   }
 
-  req.session.destroy((err) => {
-    if (err) {
-      logger.error('Error destroying session', err);
-      return next(err);
-    }
+  try {
+    await withSessionWrite(
+      req.sessionStore,
+      req.sessionID,
+      () => new Promise<void>((resolve, reject) => req.session.destroy((error) => (error ? reject(error) : resolve()))),
+    );
+  } catch (error) {
+    logger.error('Error destroying session', error);
+    return next(error);
+  }
 
-    res.clearCookie(prefix);
-
-    logger.info('SSO logout callback completed, redirecting to home');
-    res.redirect('/');
-  });
+  res.clearCookie(prefix);
+  logger.info('SSO logout callback completed, redirecting to home');
+  res.redirect('/');
 }

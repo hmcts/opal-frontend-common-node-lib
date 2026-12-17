@@ -49,16 +49,66 @@ async function request(url, headers = {}) {
   });
 }
 
-async function createProxyServer(target, timeoutInMilliseconds = 100) {
+async function createProxyServer(target, timeoutInMilliseconds = 100, session = {}, maxSessionLifetimeInMilliseconds) {
   const app = express();
   app.use((req, _res, next) => {
-    req.session = {};
+    req.session = session;
     next();
   });
-  app.use('/opal-fines-service', opalApiProxy(target, false, timeoutInMilliseconds));
+  app.use('/opal-fines-service', opalApiProxy(target, false, timeoutInMilliseconds, maxSessionLifetimeInMilliseconds));
 
   return listen(app);
 }
+
+test('rejects authenticated proxy requests after the absolute session deadline', async () => {
+  let upstreamCalled = false;
+  const upstream = await listen((_req, res) => {
+    upstreamCalled = true;
+    res.end('unexpected upstream request');
+  });
+  const proxy = await createProxyServer(upstream.url, 100, {
+    securityToken: { access_token: 'session-token' },
+    absoluteExpiresAt: new Date(Date.now() - 1_000).toISOString(),
+  });
+
+  const response = await request(`${proxy.url}/opal-fines-service/accounts`);
+
+  assert.equal(response.statusCode, 401);
+  assert.deepEqual(JSON.parse(response.body), { status: 'session-expired' });
+  assert.equal(upstreamCalled, false);
+});
+
+test('forwards a valid session and initializes its configured deadline once', async () => {
+  const upstream = await listen((req, res) => {
+    res.setHeader('Content-Digest', sha512ContentDigest(''));
+    res.statusCode = req.headers.authorization === 'Bearer access-fixture' ? 200 : 403;
+    res.end();
+  });
+  const session = { securityToken: { access_token: 'access-fixture' } };
+  const lifetime = 30_000;
+  const proxy = await createProxyServer(upstream.url, 1000, session, lifetime);
+  const before = Date.now();
+
+  assert.equal((await request(`${proxy.url}/opal-fines-service/accounts`)).statusCode, 200);
+  const deadline = session.absoluteExpiresAt;
+  assert.ok(Date.parse(deadline) >= before + lifetime);
+  assert.ok(Date.parse(deadline) <= Date.now() + lifetime);
+  assert.equal((await request(`${proxy.url}/opal-fines-service/accounts`)).statusCode, 200);
+  assert.equal(session.absoluteExpiresAt, deadline);
+});
+
+test('forwards a public request when there is no session access token', async () => {
+  const upstream = await listen((req, res) => {
+    res.setHeader('Content-Digest', sha512ContentDigest(''));
+    res.statusCode = req.headers.authorization ? 403 : 200;
+    res.end();
+  });
+  const proxy = await createProxyServer(upstream.url, 1000, {
+    absoluteExpiresAt: new Date(Date.now() - 1000).toISOString(),
+  });
+
+  assert.equal((await request(`${proxy.url}/opal-fines-service/accounts`)).statusCode, 200);
+});
 
 function captureProxyWarn() {
   const logger = Logger.getLogger('opalApiProxy');

@@ -9,7 +9,7 @@ for (const line of knownIssues.split(/\r?\n/)) {
 
   const { children } = JSON.parse(line);
   const id = String(children?.ID);
-  if (id.endsWith(' (deprecation)') && children.URL === null) continue;
+  if (id.endsWith(' (deprecation)') && (children.URL === null || children.URL === undefined)) continue;
   if (!/^\d+$/.test(id)) throw new Error('Invalid advisory ID in yarn-known-issues');
 
   ignoredAdvisories.add(id);

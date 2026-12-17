@@ -5,6 +5,8 @@ import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { getUserStateFromUserService } from '../services/opal-user-service.js';
 import RedisService from '../services/redis-service.js';
 import { Jwt } from '../utils/index.js';
+import isSessionExpired from '../session/session-expiry/is-session-expired.js';
+import readSessionTiming from '../session/session-expiry/read-session-timing.js';
 import {
   getCachedUserStateForAccessToken,
   USER_STATE_CACHE_FAILURE_MESSAGE,
@@ -26,6 +28,7 @@ export interface UserStateHandlerOptions {
   res: Response;
   userStateConfiguration: UserStateConfiguration;
   redisService?: RedisService;
+  maxSessionLifetimeInMilliseconds?: number;
 }
 
 function getAccessToken(req: Request): string | null {
@@ -76,14 +79,20 @@ export async function getUserState({
   res,
   userStateConfiguration,
   redisService: configuredRedisService,
+  maxSessionLifetimeInMilliseconds,
 }: UserStateHandlerOptions): Promise<void> {
   const redisService = configuredRedisService ?? new RedisService();
 
   res.header(CACHE_CONTROL_HEADER, USER_STATE_CACHE_CONTROL_VALUE);
 
-  const accessToken = getAccessToken(req);
+  const originalToken = getAccessToken(req);
+  const session =
+    originalToken && !Jwt.isJwtExpired(originalToken)
+      ? await readSessionTiming(req, maxSessionLifetimeInMilliseconds)
+      : undefined;
+  const accessToken = session?.securityToken?.access_token;
 
-  if (!accessToken || Jwt.isJwtExpired(accessToken)) {
+  if (!accessToken || Jwt.isJwtExpired(accessToken) || isSessionExpired(session?.absoluteExpiresAt)) {
     logger.warn('Unable to retrieve user state: missing or expired access token');
     res.sendStatus(401);
     return;

@@ -91,6 +91,12 @@ To use a local version of this library during development in another project:
 
 This setup makes it easy to switch between development and production versions of the shared library.
 
+## SSO session lifetime
+
+`ExpiryConfiguration.maxSessionLifetimeInMilliseconds` sets the absolute lifetime of an authenticated session. It
+defaults to `36000000` milliseconds (10 hours) when omitted. The consuming application should pass the same value to
+its API proxies so older sessions receive the configured deadline on their first request.
+
 ## Publish the library
 
 Once any changes have been approved and merged into the main branch, you'll need to publish a new version of the library so that it can be consumed by other projects. To do this:

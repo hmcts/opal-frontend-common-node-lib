@@ -3,11 +3,14 @@ import { createProxyMiddleware, responseInterceptor } from 'http-proxy-middlewar
 import { Logger } from '@hmcts/nodejs-logging';
 import { Socket } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-
-const logger = Logger.getLogger('opalApiProxy');
 import { rawJson, verifyContentDigest } from '../middlewares/digest-verify.middleware.js';
 import { verifyResponseDigest } from '../utils/response-digest.js';
 import { resolveOperationId } from '../utils/operation-id.js';
+import isSessionExpired from '../../session/session-expiry/is-session-expired.js';
+import readSessionTiming from '../../session/session-expiry/read-session-timing.js';
+import { DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS } from '../../session/session-expiry/session-lifetime.js';
+
+const logger = Logger.getLogger('opalApiProxy');
 
 type ProxyErrorResponse = {
   title: string;
@@ -25,6 +28,7 @@ type ProxyRequest = IncomingMessage & {
     securityToken?: {
       access_token?: string;
     };
+    absoluteExpiresAt?: string;
   };
 };
 
@@ -342,12 +346,29 @@ function sendNormalisedGatewayResponse(
  * @param logEnabled Whether to log the client IP address added to the backend request.
  * @param timeoutInMilliseconds Maximum time to wait for the backend proxy request before timing out.
  * This is intentionally required so the consuming app owns environment-specific timeout configuration.
+ * @param maxSessionLifetimeInMilliseconds Maximum absolute lifetime for authenticated sessions, in milliseconds.
+ * Defaults to 10 hours when omitted.
  * @returns Configured Express router that maps proxy timeout and transport failures without replaying requests.
  */
-const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilliseconds: number) => {
+const opalApiProxy = (
+  opalApiTarget: string,
+  logEnabled: boolean,
+  timeoutInMilliseconds: number,
+  maxSessionLifetimeInMilliseconds = DEFAULT_MAX_SESSION_LIFETIME_IN_MILLISECONDS,
+) => {
   const router = Router();
 
   router.use(rawJson());
+  router.use(async (req, res, next) => {
+    if (req.session?.securityToken?.access_token) {
+      const session = await readSessionTiming(req, maxSessionLifetimeInMilliseconds);
+      if (!session || isSessionExpired(session.absoluteExpiresAt)) {
+        res.status(401).json({ status: 'session-expired' });
+        return;
+      }
+    }
+    next();
+  });
   router.use(verifyContentDigest);
 
   const handleProxyResponse = responseInterceptor(async (responseBuffer, proxyRes, req, res) =>
