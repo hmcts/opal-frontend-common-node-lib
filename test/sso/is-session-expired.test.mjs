@@ -40,3 +40,25 @@ test('defaults the absolute session deadline to ten hours', () => {
   assert.ok(Date.parse(deadline) >= beforeInitialization + 10 * 60 * 60 * 1000);
   assert.ok(Date.parse(deadline) <= Date.now() + 10 * 60 * 60 * 1000);
 });
+
+test('expires at the exact deadline', (t) => {
+  const deadline = new Date('2030-01-01T00:00:00Z');
+  t.mock.method(Date, 'now', () => deadline.getTime());
+  assert.equal(isSessionExpired(deadline.toISOString()), true);
+});
+
+test('does not initialize a deadline for an anonymous session', () => {
+  const session = {};
+  assert.equal(ensureSessionDeadline(session, 60_000), undefined);
+  assert.deepEqual(session, {});
+});
+
+test('falls back to ten hours for invalid or unrepresentable lifetimes', (t) => {
+  const now = Date.parse('2030-01-01T00:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+
+  for (const lifetime of [0, -1, NaN, Infinity, Number.MAX_SAFE_INTEGER]) {
+    const session = { securityToken: {} };
+    assert.equal(Date.parse(ensureSessionDeadline(session, lifetime)), now + 36_000_000);
+  }
+});

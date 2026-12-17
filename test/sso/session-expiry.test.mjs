@@ -76,3 +76,34 @@ test('keeps the simulated expiry stable across page refreshes', () => {
   assert.equal(req.session.testExpiry, firstResponse.body.expiry);
   assert.equal(secondResponse.body.expiry, firstResponse.body.expiry);
 });
+
+test('returns no expiry or warning threshold for an anonymous session', () => {
+  const req = { session: {} };
+  const res = createResponse();
+
+  sessionExpiry(req, res, false, 60_000, 30_000);
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { expiry: null, absoluteExpiry: null, warningThresholdInMilliseconds: null });
+  assert.equal(req.session.absoluteExpiresAt, undefined);
+});
+
+test('reports the earlier access token expiry in production and clears a simulated expiry', () => {
+  const tokenExpiry = Math.floor(Date.now() / 1000) * 1000 + 60_000;
+  const absoluteExpiry = new Date(tokenExpiry + 60_000).toISOString();
+  const req = {
+    session: {
+      securityToken: { access_token: createAccessToken(tokenExpiry) },
+      testExpiry: new Date(tokenExpiry - 30_000).toISOString(),
+      absoluteExpiresAt: absoluteExpiry,
+    },
+  };
+  const res = createResponse();
+
+  sessionExpiry(req, res, false, 10_000, 30_000);
+
+  assert.equal(Date.parse(res.body.expiry), tokenExpiry);
+  assert.equal(res.body.absoluteExpiry, absoluteExpiry);
+  assert.equal(res.body.warningThresholdInMilliseconds, 30_000);
+  assert.equal(req.session.testExpiry, undefined);
+});

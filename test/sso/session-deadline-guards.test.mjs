@@ -108,3 +108,28 @@ test('user-state handler rejects a request with an expired access token', async 
   assert.equal(res.statusCode, 401);
   assert.equal(res.headers['Cache-Control'], 'no-store, must-revalidate');
 });
+
+test('authentication status accepts a valid access token before the deadline', (t) => {
+  const res = {
+    header: t.mock.fn(),
+    status: t.mock.fn(() => res),
+    send: t.mock.fn(),
+  };
+  const req = {
+    session: {
+      securityToken: { access_token: createAccessToken(Date.now() + 60_000) },
+      absoluteExpiresAt: new Date(Date.now() + 30_000).toISOString(),
+    },
+  };
+
+  ssoAuthenticated(req, res);
+
+  assert.deepEqual(
+    res.status.mock.calls.map(({ arguments: args }) => args),
+    [[200]],
+  );
+  assert.deepEqual(
+    res.send.mock.calls.map(({ arguments: args }) => args),
+    [[true]],
+  );
+});

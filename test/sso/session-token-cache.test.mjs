@@ -28,3 +28,11 @@ test('persists the serialized MSAL cache in the server-side session', () => {
 
   assert.equal(req.session.msalTokenCache, 'serialized-token-cache');
 });
+
+test('leaves the MSAL cache alone if the session has no serialized cache', (t) => {
+  const getTokenCache = t.mock.fn();
+
+  restoreSessionTokenCache({ session: {} }, { getTokenCache });
+
+  assert.equal(getTokenCache.mock.callCount(), 0);
+});

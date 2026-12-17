@@ -86,7 +86,12 @@ test('uses MSAL silent acquisition and persists the renewed token and cache befo
   assert.equal(req.session.msalTokenCache, 'serialized-msal-cache');
   assert.equal(saved, true);
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(res.body, { status: 'renewed', expiry: expiresOn.toISOString(), absoluteExpiry: null });
+  assert.ok(Date.parse(req.session.absoluteExpiresAt) > Date.now());
+  assert.deepEqual(res.body, {
+    status: 'renewed',
+    expiry: expiresOn.toISOString(),
+    absoluteExpiry: req.session.absoluteExpiresAt,
+  });
 });
 
 test('restarts the configured test expiry after a successful renewal', async () => {
@@ -206,4 +211,78 @@ test('does not renew after the absolute session deadline', async () => {
 
   assert.equal(acquireTokenSilentCalled, false);
   assert.deepEqual(res.body, { status: 'session-expired' });
+});
+
+test('requires interaction when the session account is missing from the cache', async (t) => {
+  const req = createRequest({ access_token: 'old-token', accountHomeId: 'account-id' });
+  const res = createResponse();
+  const acquireTokenSilent = t.mock.fn();
+
+  await ssoSilentRenew({
+    req,
+    res,
+    clientId: 'client-id',
+    msalInstance: {
+      getTokenCache: () => ({ getAccountByHomeId: async () => null }),
+      acquireTokenSilent,
+    },
+  });
+
+  assert.deepEqual(res.body, { status: 'interaction-required' });
+  assert.equal(acquireTokenSilent.mock.callCount(), 0);
+});
+
+const createRenewalClient = (acquireTokenSilent) => ({
+  getTokenCache: () => ({
+    getAccountByHomeId: async () => ({ homeAccountId: 'account-id' }),
+    serialize: () => 'serialized-cache-fixture',
+  }),
+  acquireTokenSilent,
+});
+
+test('discards a renewal that finishes at the session deadline', async (t) => {
+  const deadline = Date.parse('2030-01-01T00:00:00Z');
+  let now = deadline - 1;
+  t.mock.method(Date, 'now', () => now);
+  const req = createRequest({ access_token: 'old-token', accountHomeId: 'account-id' });
+  req.session.absoluteExpiresAt = new Date(deadline).toISOString();
+  const save = t.mock.method(req.session, 'save');
+  const res = createResponse();
+  const msalInstance = createRenewalClient(async () => {
+    now = deadline;
+    return { accessToken: 'new-token', expiresOn: new Date(deadline + 60_000) };
+  });
+
+  await ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' });
+
+  assert.deepEqual(res.body, { status: 'session-expired' });
+  assert.equal(req.session.securityToken.access_token, 'old-token');
+  assert.equal(save.mock.callCount(), 0);
+});
+
+test('rejects an MSAL response without an expiry', async () => {
+  const req = createRequest({ access_token: 'old-token', accountHomeId: 'account-id' });
+  const res = createResponse();
+  const msalInstance = createRenewalClient(async () => ({ accessToken: 'new-token', expiresOn: null }));
+
+  await assert.rejects(
+    ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' }),
+    /did not return an access token expiry/,
+  );
+  assert.equal(req.session.securityToken.access_token, 'old-token');
+  assert.equal(res.body, undefined);
+});
+
+test('does not return a successful renewal if saving the session fails', async () => {
+  const req = createRequest({ access_token: 'old-token', accountHomeId: 'account-id' });
+  const saveError = new Error('session store unavailable');
+  req.session.save = (callback) => callback(saveError);
+  const res = createResponse();
+  const msalInstance = createRenewalClient(async () => ({
+    accessToken: 'new-token',
+    expiresOn: new Date(Date.now() + 60_000),
+  }));
+
+  await assert.rejects(ssoSilentRenew({ req, res, msalInstance, clientId: 'client-id' }), saveError);
+  assert.equal(res.body, undefined);
 });
