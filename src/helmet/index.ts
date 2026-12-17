@@ -1,6 +1,7 @@
 import * as express from 'express';
 import helmet from 'helmet';
 import { Logger } from '@hmcts/nodejs-logging';
+import { randomBytes } from 'node:crypto';
 
 const logger = Logger.getLogger('helmet');
 const self = "'self'";
@@ -20,9 +21,15 @@ export class Helmet {
     this.developmentMode = developmentMode;
   }
 
-  public enableFor(app: express.Express, enabled: boolean): void {
+  public enableFor(app: express.Express, enabled: boolean, strict = false): void {
     if (enabled) {
       logger.info('Helmet enabled');
+      if (strict) {
+        app.use((_req, res, next) => {
+          res.locals['cspNonce'] = randomBytes(32).toString('base64');
+          next();
+        });
+      }
       // include default helmet functions
       const scriptSrc = [self, dynatraceDomain, "'sha256-+6WnXIl4mbFTCARd8N3COQmT3bJJmo32N8q8ZSQAIcU='"];
 
@@ -38,14 +45,27 @@ export class Helmet {
         helmet({
           contentSecurityPolicy: {
             directives: {
-              connectSrc: [self, dynatraceDomain, LaunchDarklyDomain, azureDomain, applicationInsightsDomain],
+              connectSrc: [
+                self,
+                dynatraceDomain,
+                LaunchDarklyDomain,
+                ...(strict ? [] : [azureDomain]),
+                applicationInsightsDomain,
+              ],
               defaultSrc: ["'none'"],
               fontSrc: [self, 'data:'],
               imgSrc: [self],
               objectSrc: [self],
               scriptSrc,
-              styleSrc: [self, unsafeInline],
-              scriptSrcAttr: [unsafeInline],
+              ...(strict
+                ? {
+                    styleSrc: [self, (_req, res) => `'nonce-${(res as express.Response).locals['cspNonce']}'`],
+                    styleSrcAttr: ["'none'"],
+                  }
+                : {
+                    styleSrc: [self, unsafeInline],
+                    scriptSrcAttr: [unsafeInline],
+                  }),
             },
           },
           referrerPolicy: { policy: 'origin' },
