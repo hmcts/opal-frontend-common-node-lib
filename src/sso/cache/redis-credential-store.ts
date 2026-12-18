@@ -24,14 +24,8 @@ export type Completion =
   | { kind: 'unavailable'; retryMs: number }
   | { kind: 'sign-in' | 'identity-changed' };
 
-type LoginSession = Pick<SessionData, 'cookie' | 'renewal' | 'loginAttempt'>;
-
-interface PendingLogin {
-  cookie: SessionData['cookie'];
-  loginAttempt: NonNullable<SessionData['loginAttempt']>;
-}
-
-type Update = 'save' | 'delete' | 'retire' | PendingLogin | { ttl: number; ttlOnly?: boolean };
+type LoginSession = Pick<SessionData, 'cookie' | 'renewal'>;
+type Update = 'save' | 'delete' | { ttl: number };
 
 interface Snapshot {
   key: string;
@@ -111,50 +105,23 @@ const compareAndSet =
   if ARGV[4] ~= '' then
     return redis.call('SET', KEYS[1], ARGV[3], 'XX', 'EX', ARGV[4]) and 1 or 0
   end
-  if not redis.call('SET', KEYS[1], ARGV[3], 'XX', 'KEEPTTL') then return 0 end
-  if ARGV[5] then
-    local ttl = redis.call('PTTL', KEYS[1])
-    if ttl < 0 or now + ttl > tonumber(ARGV[5]) then
-      return redis.call('PEXPIREAT', KEYS[1], ARGV[5])
-    end
-  end
-  return 1
+  return redis.call('SET', KEYS[1], ARGV[3], 'XX', 'KEEPTTL') and 1 or 0
 `;
-
-// Keep the old SID retired for the full TTL. An in-flight request may still be waiting
-// to read it after the new cookies have been sent. Express replaces absent sessions.
-export const retirementSeconds = 5;
-const retired = { loginRetired: true };
-const retiredJson = JSON.stringify(retired);
 
 export class RedisCredentialStore {
   constructor(private readonly client: Pick<RedisClientType, 'eval'>) {}
 
   private async write(
     snapshot: Snapshot,
-    value: LoginSession | typeof retired | null,
+    value: LoginSession | null,
     until = Infinity,
     ttl?: number,
-    retainUntil?: number,
   ): Promise<boolean> {
     const { key, raw, deadline, redisDeadline } = snapshot;
     const args = [String(Math.min(redisDeadline, until)), raw, value ? JSON.stringify(value) : '', String(ttl ?? '')];
-    if (retainUntil !== undefined) args.push(String(retainUntil));
     const result = await bounded(this.client.eval(compareAndSet, { keys: [key], arguments: args }), deadline);
     if (result === -1) throw new Error('Session update expired');
     return result === 1;
-  }
-
-  private applyUpdate(snapshot: Snapshot, action: Update, until: number): Promise<boolean> {
-    if (action === 'retire') return this.write(snapshot, retired, until, retirementSeconds);
-    // Discard the old login without extending either the session or the pending attempt.
-    if (typeof action === 'object' && 'loginAttempt' in action) {
-      return this.write(snapshot, action, until, undefined, action.loginAttempt.expiresAt);
-    }
-    // A TTL-only touch compares the live session without rewriting the MSAL cache.
-    const expiry = typeof action === 'object' ? action : undefined;
-    const value = action === 'delete' || expiry?.ttlOnly ? null : snapshot.session;
-    return this.write(snapshot, value, until, expiry?.ttl);
   }
 
   async read(key: string, deadline = storeDeadline()): Promise<Snapshot> {
@@ -162,28 +129,18 @@ export class RedisCredentialStore {
     const [raw, now] = (await bounded(this.client.eval(readSession, { keys: [key] }), deadline)) as [string, number];
     // Subtract the entire read round trip, even when the reply was delayed.
     const redisDeadline = now + Math.floor(deadline - performance.now());
-    const session = raw && raw !== retiredJson ? JSON.parse(raw) : null;
+    const session = raw ? JSON.parse(raw) : null;
     return { key, raw, now, deadline, redisDeadline, session };
   }
 
-  // Express issues a fresh ID for both missing and unusable sessions. Only the
-  // exact invalid record for this origin can be replaced or deleted.
-  async retireUnloadedSession(key: string, origin: string, action: 'login' | 'logout'): Promise<boolean> {
+  // Replace credentials only if the login that started this request is still current.
+  async saveLogin(key: string, value: LoginSession, ttl: number, previousContext?: string): Promise<void> {
     const snapshot = await this.read(key);
-    if (snapshot.raw) {
-      const { renewal, loginAttempt } = snapshot.session ?? {};
-      if (renewal?.origin !== origin || validLogin(renewal)) return false;
-      if (loginAttempt && loginAttempt.origin !== origin) return false;
+    const live = snapshot.session?.renewal;
+    if (live?.loginContext !== previousContext || (live && live.origin !== value.renewal?.origin)) {
+      throw new Error('Login changed');
     }
-    if (action === 'logout') return !snapshot.raw || this.write(snapshot, null);
-    return this.write(snapshot, retired, undefined, retirementSeconds);
-  }
-
-  async insert(key: string, value: LoginSession | ((now: number) => PendingLogin), ttl: number): Promise<void> {
-    const snapshot = await this.read(key);
-    if (snapshot.raw || ttl <= 0) throw new Error('Login not created');
-    const session = typeof value === 'function' ? value(snapshot.now) : value;
-    if (!(await this.write(snapshot, session, undefined, ttl))) throw new Error('Login not created');
+    if (ttl <= 0 || !(await this.write(snapshot, value, undefined, ttl))) throw new Error('Login not saved');
   }
 
   async claim(binding: Binding, snapshot: Snapshot, owner: string): Promise<boolean> {
@@ -214,7 +171,8 @@ export class RedisCredentialStore {
       if (!snapshot.session) return false;
       const action = change(snapshot.session, snapshot.now);
       if (!action) return false;
-      if (await this.applyUpdate(snapshot, action, until)) return true;
+      const ttl = typeof action === 'object' ? action.ttl : undefined;
+      if (await this.write(snapshot, action === 'save' ? snapshot.session : null, until, ttl)) return true;
     }
     throw new Error('Session update conflict');
   }
@@ -240,17 +198,7 @@ export class RedisCredentialStore {
         } else if (outcome.kind === 'unavailable') {
           live.retryAtMs = now + outcome.retryMs;
         } else {
-          // A concurrent interactive sign-in may already be validating its code. Keep only that attempt.
-          const { cookie, loginAttempt } = session;
-          if (
-            loginAttempt?.origin !== binding.origin ||
-            typeof loginAttempt.state !== 'string' ||
-            !loginAttempt.state ||
-            !Number.isSafeInteger(loginAttempt.expiresAt) ||
-            loginAttempt.expiresAt <= now
-          )
-            return 'delete';
-          return { cookie, loginAttempt };
+          return 'delete';
         }
         delete live.renewalLock;
         return 'save';

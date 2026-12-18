@@ -1,15 +1,33 @@
+import { DateTime } from 'luxon';
 export class Jwt {
   //Returns payload of JWT
   static parseJwt(token: string) {
     return JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString());
   }
 
-  static isJwtExpired(token: string | undefined): boolean {
-    if (!token) return true;
+  //If token doesn't exist, or is expired, return as invalid
+  static isJwtExpired(token: string | undefined) {
     try {
-      // JWT expiry is in epoch seconds. Local clock times can repeat when daylight saving ends.
-      const exp: unknown = this.parseJwt(token)?.exp;
-      return typeof exp !== 'number' || !Number.isFinite(exp) || exp <= Date.now() / 1000;
+      if (token) {
+        const payload = this.parseJwt(token);
+
+        if (payload.exp) {
+          //Create date from expiry, argument must be in ms so multiply by 1000
+
+          const jwtExpiry = DateTime.fromMillis(payload.exp * 1000).toISO();
+          const currentDateTime = DateTime.now().toISO();
+
+          if (!jwtExpiry) {
+            return true;
+          }
+
+          //If JWT expiry is after now, then return as valid
+          if (jwtExpiry > currentDateTime) {
+            return false;
+          }
+        }
+      }
+      return true;
     } catch {
       return true;
     }

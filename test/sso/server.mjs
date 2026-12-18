@@ -1,13 +1,11 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import http from 'node:http';
-import cookieParser from 'cookie-parser';
 import express from 'express';
 import { CSRFToken } from '../../dist/csrf-token/index.js';
 import opalApiProxy from '../../dist/proxy/opal-api-proxy/index.js';
 import { Routes } from '../../dist/routes/index.js';
 import SessionStorage from '../../dist/session/session-storage/index.js';
-import { loginRedirect } from '../../dist/sso/renewable-session.js';
 import { acquireLoginCredentials } from '../../dist/sso/resolve-credential.js';
 import { getUserState } from '../../dist/user-state/index.js';
 import { identityProvider } from './fixtures.mjs';
@@ -47,7 +45,7 @@ export function options(app, routesConfiguration, target, ssoEnabled = true) {
     ssoConfiguration: {
       authenticated: authPath,
       login: '/start',
-      loginCallback: '/finish',
+      loginCallback: '/sso/login-callback',
       logout: '/end',
       logoutCallback: '/signed-out',
     },
@@ -62,19 +60,7 @@ export function options(app, routesConfiguration, target, ssoEnabled = true) {
   };
 }
 
-// Use the same session store and cookie publication as the SSO callback.
-export async function server(
-  t,
-  {
-    sso = true,
-    redisEnabled = true,
-    prefix = 'sid',
-    maxAge = null,
-    sameSite = true,
-    earlyParser = false,
-    beforeRoutes,
-  } = {},
-) {
+export async function server(t, { sso = true, redisEnabled = true } = {}) {
   const provider = identityProvider(t);
   const frontendHostname = new URL(provider.redirectUri).origin;
   const config = { ...provider.config, frontendHostname, prefix: 'sid', internalServerErrorPath: '/error' };
@@ -111,36 +97,29 @@ export async function server(
       res.destroy();
       return;
     }
-    const login = req.url === '/state' && req.headers['x-new-login'] === 'true';
-    const status = (login && upstream.checkUser ? await upstream.checkUser() : undefined) ?? upstream.status;
+    const status = upstream.status;
     if (req.url === '/state' && status === 200 && redis) {
       const key = permissionsFor(req.headers.authorization);
-      call.permissionsKey = key;
       cleanupKeys.add(key);
       await redis.set(key, JSON.stringify({ cache_name: key }), {
         expiration: { type: 'EX', value: 120 },
       });
     }
-    const conflict = login && status === 409;
-    if (conflict) res.setHeader('ETag', randomUUID());
     res.writeHead(status, {
       'content-type': 'application/json',
       'X-Opal-Session': randomUUID(),
-      'X-Opal-Login': randomUUID(),
     });
-    res.end(conflict ? JSON.stringify({ resourceId: randomUUID() }) : '{}');
+    res.end('{}');
   });
   const app = express();
-  if (earlyParser) app.use(earlyParser === true ? cookieParser() : earlyParser);
   const port = Number(process.env.OPAL_TEST_REDIS_PORT);
   if (redisEnabled && (!Number.isInteger(port) || port < 1))
     throw new Error('Set OPAL_TEST_REDIS_PORT to a disposable loopback Redis');
-  const secret = randomUUID();
   new SessionStorage().enableFor(app, {
-    prefix,
-    secret,
-    maxAge,
-    sameSite,
+    prefix: 'sid',
+    secret: randomUUID(),
+    maxAge: null,
+    sameSite: true,
     secure: false,
     redisEnabled,
     redisConnectionString: 'redis://127.0.0.1:' + port,
@@ -161,25 +140,20 @@ export async function server(
   app.use((req, res, next) => {
     id = req.sessionID;
     cleanupKeys.add('sess:' + id);
-    res.on('finish', () => cleanupKeys.add('sess:' + req.sessionID));
     sessionStore = req.sessionStore;
     next();
   });
-  if (beforeRoutes) app.use(beforeRoutes);
-  const loginContext = randomUUID();
   app.get('/seed', async (req, res) => {
-    req.session.renewal = { origin: frontendHostname, loginContext, version: 1, credentials };
+    req.session.renewal = { origin: frontendHostname, loginContext: randomUUID(), version: 1, credentials };
     await store.createLogin(req.sessionID, req.session);
-    req.csrfToken({ overwrite: true });
-    loginRedirect(res, '/', true);
+    res.redirect('/');
   });
   app.get('/health', (_req, res) => res.sendStatus(200));
   const routes = options(app, sso ? config : { prefix: 'sid' }, target, sso);
-  if (!sso) routes.ssoConfiguration.loginCallback = '/sso/login-callback';
   app.get('/direct', (req, res) => getUserState({ ...routes, req, res, opalUserServiceUrl: target }));
   for (const mount of ['/fines', '/files', '/rm', '/users']) app.use(mount, opalApiProxy(target, false, 2000));
   new Routes().enableFor(routes);
-  app.use((_error, _req, res, _next) => res.sendStatus(500));
+  app.use((error, _req, res, _next) => res.sendStatus(error.status ?? 500));
   const url = await listen(t, app);
   const entry = sso ? '/seed' : '/start?email=' + randomUUID();
   let start = await localFetch(url + entry, { redirect: 'manual' });
@@ -189,31 +163,17 @@ export async function server(
     if (start.status !== 302) throw new Error('Stub login callback failed');
   }
   const cookie = cookiesFrom(start);
-  const sessionName = (prefix || 'connect.sid') + '=';
-  const sessionCookie = (value) => value.split('; ').find((item) => item.startsWith(sessionName));
-  const sid = sessionCookie(cookie);
-  const readSession = async (value) => {
-    const signed = sessionCookie(value);
-    if (!signed) return null;
-    const sessionId = cookieParser.signedCookie(decodeURIComponent(signed.slice(sessionName.length)), secret);
-    return JSON.parse(await redis.get('sess:' + sessionId));
-  };
+  const sid = cookie.split('; ').find((item) => item.startsWith('sid='));
   const key = 'sess:' + id;
   const read = async () => JSON.parse(await redis.get(key));
   const request = (path, init = {}) =>
     localFetch(url + path, { redirect: 'manual', ...init, headers: { cookie, ...init.headers } });
-  const beginLogin = async (initial = cookie) => {
-    const response = await request('/start', { headers: { cookie: initial } });
-    const location = response.headers.get('location');
-    const state = location && new URL(location, url).searchParams.get('state');
-    // Cross-site form_post only carries the session cookie, without the Strict CSRF cookie.
-    return { response, state, cookie: sessionCookie(cookiesFrom(response)) ?? sessionCookie(initial) ?? '' };
-  };
-  const finishLogin = ({ state, cookie }) => {
-    const body = new URLSearchParams({ code: randomUUID() });
-    if (state != null) body.set('state', state);
-    return request('/finish', { method: 'POST', headers: { cookie }, body });
-  };
+  const finishLogin = (cookie = sid) =>
+    request('/sso/login-callback', {
+      method: 'POST',
+      headers: { cookie },
+      body: new URLSearchParams({ code: randomUUID() }),
+    });
   const save = (body, headers = {}, init = {}) =>
     request(apiPath, {
       method: 'PUT',
@@ -222,7 +182,6 @@ export async function server(
       headers: {
         'content-type': 'application/json',
         'content-digest': digest(body),
-        'x-opal-login': loginContext,
         ...headers,
       },
     });
@@ -236,11 +195,8 @@ export async function server(
     provider,
     credentials,
     permissionsKey,
-    loginContext,
     request,
-    beginLogin,
     finishLogin,
-    readSession,
     save,
     calls,
     upstream,

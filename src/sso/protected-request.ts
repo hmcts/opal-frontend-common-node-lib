@@ -5,11 +5,10 @@ import { Jwt } from '../utils/jwt.js';
 import { hasLifetime, resolveCredential } from './resolve-credential.js';
 import { sessionSettings } from './renewable-session.js';
 
-export const LOGIN_HEADER = 'x-opal-login';
 export const SESSION_HEADER = 'x-opal-session';
 
-type Failure = 'unavailable' | 'sign-in' | 'changed';
-type Credential = { bearer: string; expiresAtMs?: number; loginContext?: string };
+type Failure = 'unavailable' | 'sign-in';
+type Credential = { bearer: string; expiresAtMs?: number };
 
 // Keep the bearer out of Express session writes, application locals and SSR response data.
 const resolved = new WeakMap<IncomingMessage, Credential>();
@@ -80,19 +79,14 @@ export async function requestCredential(
     return stubCredential(req, res);
   }
   if (!settings || !req.sessionID) return sessionFailure(req, res, 'unavailable', authentication);
-  const supplied = req.get(LOGIN_HEADER);
-  const write = isWrite(req);
-  if ((write || supplied !== undefined) && supplied !== login.loginContext) {
-    return sessionFailure(req, res, 'changed', authentication);
-  }
   // Writes require a live login even with a warm bearer.
   const { store, config, origin } = settings;
   const binding = { key: store.prefix + req.sessionID, origin, loginContext: login.loginContext };
-  const result = await resolveCredential(binding, { ...config, store: store.credentials }, login, write);
+  const result = await resolveCredential(binding, { ...config, store: store.credentials }, login, isWrite(req));
   if (result.kind !== 'ready') {
-    return sessionFailure(req, res, result.kind === 'identity-changed' ? 'changed' : result.kind, authentication);
+    return sessionFailure(req, res, result.kind === 'unavailable' ? 'unavailable' : 'sign-in', authentication);
   }
-  const credential = { bearer: result.bearer, expiresAtMs: result.expiresAtMs, loginContext: login.loginContext };
+  const credential = { bearer: result.bearer, expiresAtMs: result.expiresAtMs };
   resolved.set(req, credential);
   return credential;
 }

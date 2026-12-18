@@ -81,6 +81,20 @@ test('a due early renewal surfaces the interaction challenge that ordinary silen
   assert.equal(provider.renewals, 2);
 });
 
+test('a three-minute token is reused until halfway through its lifetime', async (t) => {
+  const provider = identityProvider(t);
+  provider.expiresIn = 180;
+  let current = await login(provider);
+  assert.equal(current.renewAtMs, Date.now() + 90_000);
+  for (let i = 0; i < 3; i++) current = await renewCredentials(current, provider.config);
+  assert.equal(provider.renewals, 0);
+
+  t.mock.timers.tick(90_000);
+  current = await renewCredentials(current, provider.config);
+  await renewCredentials(current, provider.config);
+  assert.equal(provider.renewals, 1);
+});
+
 test('the earlier JWT expiry sets the five-minute renewal boundary', async (t) => {
   const provider = identityProvider(t);
   t.mock.timers.tick(500);

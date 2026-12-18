@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { RenewalSessionStore } from '../../dist/session/session-storage/renewal-session-store.js';
 import { resolveCredential } from '../../dist/sso/resolve-credential.js';
-import { login, redisClient } from './fixtures.mjs';
+import { login } from './fixtures.mjs';
 
 async function setup(t) {
   const data = await login(t);
@@ -13,41 +13,6 @@ async function setup(t) {
   const resolve = () => resolveCredential(data.binding, { ...data.provider.config, store: store.credentials });
   t.mock.timers.tick(7_200_000);
   return { ...data, store, resolve };
-}
-
-test('ordinary activity cannot extend a pending sign-in', async (t) => {
-  const { store, redis, id, binding } = await setup(t);
-  await redis.del(binding.key);
-  await store.beginLogin(id, { cookie: {} }, randomUUID());
-  const deadline = await redis.pExpireTime(binding.key);
-  const pending = await store.get(id);
-  await store.touch(id, pending);
-  assert.equal(await redis.pExpireTime(binding.key), deadline);
-});
-
-for (const conflicts of [1, 3]) {
-  test('commit sees ' + conflicts + ' concurrent session changes without repeating the provider call', async (t) => {
-    const { redis, provider, resolve, read, binding } = await setup(t);
-    const other = await redisClient(t);
-    const expires = await redis.pExpireTime(binding.key);
-    const execute = redis.eval.bind(redis);
-    let attempts = 0;
-    t.mock.method(redis, 'eval', async (script, args) => {
-      if (provider.renewals && args.arguments?.length && attempts++ < conflicts) {
-        const live = await read();
-        live.loginAttempt = { origin: binding.origin, state: randomUUID(), expiresAt: Date.now() + 600_000 };
-        await other.set(binding.key, JSON.stringify(live), { expiration: { type: 'KEEPTTL' } });
-      }
-      return execute(script, args);
-    });
-    assert.equal((await resolve()).kind, conflicts === 3 ? 'unavailable' : 'ready');
-    assert.equal(provider.renewals, 1);
-    assert.equal(attempts, conflicts === 3 ? 3 : 2);
-    assert.equal(await redis.pExpireTime(binding.key), expires);
-    const live = await read();
-    assert.ok(live.loginAttempt);
-    assert.equal(live.renewal.version, conflicts === 3 ? 1 : 2);
-  });
 }
 
 test('an Express save cannot write a stale session over a successful renewal', async (t) => {
@@ -61,10 +26,10 @@ test('an Express save cannot write a stale session over a successful renewal', a
   assert.ok(JSON.stringify(await read()) === JSON.stringify(current));
 });
 
-test('a stale save and touch cannot recreate a deleted login or replace its successor', async (t) => {
+test('a stale session cannot restore a deleted login or revoke its successor', async (t) => {
   const { read, seed, store, id, session, redis, binding } = await setup(t);
   const stale = await store.get(id);
-  await store.destroy(id);
+  await store.revoke(id, stale.renewal.loginContext);
   await store.set(id, stale);
   await store.touch(id, stale);
   assert.equal(await redis.exists(binding.key), 0);
@@ -73,6 +38,8 @@ test('a stale save and touch cannot recreate a deleted login or replace its succ
   const successorExpiry = await redis.pExpireTime(binding.key);
   await store.set(id, stale);
   await store.touch(id, stale);
+  await store.revoke(id, stale.renewal.loginContext);
+  await store.revoke(id);
   assert.equal((await read()).renewal.loginContext, session.renewal.loginContext);
   assert.equal(await redis.pExpireTime(binding.key), successorExpiry);
 });
@@ -97,7 +64,7 @@ test('activity only extends the TTL when a renewal races the touch', async (t) =
   assert.ok((await redis.ttl(binding.key)) >= 86_399);
 });
 
-test('a fresh ID is required, with the store prefix and connect-redis TTL', async (t) => {
+test('login requires a matching session and uses the store prefix and TTL', async (t) => {
   const { session, redis, binding, id, store } = await setup(t);
   await assert.rejects(store.createLogin(id, session));
   await redis.del(binding.key);

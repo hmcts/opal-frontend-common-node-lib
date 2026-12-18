@@ -26,7 +26,6 @@ test(
   async (t) => {
     const { provider, binding, resolve, redis, read } = await setup(t);
     const second = await redisClient(t);
-    // A short-lived replacement is already inside the renewal window. Waiters still share it.
     provider.expiresIn = 180;
     const gate = holdRenewal(provider);
     const first = resolve();
@@ -89,6 +88,7 @@ for (const outcome of ['retry delay', 'active lease']) {
     first.release();
     assert.equal((await owner).kind, 'ready');
 
+    t.mock.timers.tick(90_000); // The three-minute replacement is now due for renewal.
     const retry = outcome === 'retry delay';
     const second = holdRenewal(provider);
     provider.response = () =>

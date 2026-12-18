@@ -147,9 +147,8 @@ test('proxy forwards an incoming W3C traceparent header when Application Insight
   assert.equal(upstreamTraceparent, traceparent);
 });
 
-test('proxy strips reserved headers both ways and ignores client authorization without a session token', async () => {
+test('proxy strips the session marker both ways and ignores client authorization without a session token', async () => {
   const reservedHeaders = () => ({
-    'X-Opal-Login': crypto.randomUUID(),
     'X-Opal-Session': crypto.randomUUID(),
   });
   const dispatches = [];
@@ -157,7 +156,6 @@ test('proxy strips reserved headers both ways and ignores client authorization w
   const upstream = await listen((req, res) => {
     dispatches.push({
       authorization: 'authorization' in req.headers,
-      login: 'x-opal-login' in req.headers,
       session: 'x-opal-session' in req.headers,
     });
     res.writeHead(401, { 'Content-Type': 'application/problem+json', ...reservedHeaders() });
@@ -175,12 +173,10 @@ test('proxy strips reserved headers both ways and ignores client authorization w
   assert.deepEqual(
     {
       dispatches,
-      returnedLogin: 'x-opal-login' in response.headers,
       returnedSession: 'x-opal-session' in response.headers,
     },
     {
-      dispatches: [{ authorization: false, login: false, session: false }],
-      returnedLogin: false,
+      dispatches: [{ authorization: false, session: false }],
       returnedSession: false,
     },
   );

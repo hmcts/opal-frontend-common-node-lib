@@ -1,76 +1,41 @@
-import { randomUUID } from 'node:crypto';
-import type { Request, Response } from 'express';
-import type { ConfidentialClientApplication } from '@azure/msal-node';
-import type { SessionData } from 'express-session';
-import type RoutesConfiguration from '../interfaces/routes-config.js';
-import { retirementSeconds } from './cache/redis-credential-store.js';
-import { sessionFailure } from './protected-request.js';
-import {
-  currentAttempt,
-  loginCookieName,
-  loginRedirect,
-  needsLoginCookie,
-  resumeStrictEntry,
-  sessionLoad,
-  sessionSettings,
-} from './renewable-session.js';
+import { NextFunction, Response } from 'express';
+import { Logger } from '@hmcts/nodejs-logging';
+import { ConfidentialClientApplication } from '@azure/msal-node';
 
-export default async function ssoLoginHandler(
-  req: Request,
+/**
+ * Initiates the SSO login process by generating an authorization code URL and redirecting the user.
+ *
+ * @param res - The Express response object used to redirect the user.
+ * @param next - The Express next middleware function for error handling.
+ * @param msalInstance - An instance of MSAL ConfidentialClientApplication used to generate the auth code URL.
+ * @param frontendHostname - The base URL of the frontend application.
+ * @param ssoLoginCallback - The callback path to be appended to the frontend hostname for redirection after login.
+ *
+ * @remarks
+ * This function constructs the authorization code URL with the required scopes and redirect URI,
+ * then redirects the user to the authentication provider. If an error occurs, it logs the error and
+ * passes it to the next middleware.
+ */
+const ssoLoginHandler = async (
   res: Response,
-  client: ConfidentialClientApplication,
-  routes: RoutesConfiguration,
-): Promise<void> {
-  const { frontendHostname, internalServerErrorPath } = routes;
-  const settings = sessionSettings(req.app);
-  res.set('Cache-Control', 'no-store');
+  next: NextFunction,
+  msalInstance: ConfidentialClientApplication,
+  frontendHostname: string,
+  ssoLoginCallback: string,
+) => {
+  const logger = Logger.getLogger('sso-login');
   try {
-    if (!settings) throw new Error('SSO unavailable');
-    const { store, loginCallback } = settings;
-    if (resumeStrictEntry(req, res, store)) return;
-    const rejectReplacement = () => {
-      Reflect.deleteProperty(req, 'session');
-      return sessionFailure(req, res, 'unavailable');
-    };
-    let publishBy = Infinity;
-    const previous: unknown = req.signedCookies[store.cookieName];
-    if (typeof previous === 'string' && previous !== req.sessionID && !store.hasLoadedSession(req.session)) {
-      // Reserve the old SID before waiting on the provider so another late start cannot win.
-      const load = sessionLoad(req);
-      if (!load) return rejectReplacement();
-      publishBy = load.started + retirementSeconds * 1000;
-      if (
-        performance.now() >= publishBy ||
-        !(await store.credentials.retireUnloadedSession(store.prefix + previous, settings.origin, 'login'))
-      )
-        return rejectReplacement();
-    }
-    const state = randomUUID();
-    const redirectUri = frontendHostname + loginCallback;
-    const url = await client.getAuthCodeUrl({ scopes: ['user.read'], redirectUri, responseMode: 'form_post', state });
-    if (performance.now() >= publishBy) return rejectReplacement();
-    const fresh = await store.beginLogin(req.sessionID, req.session as SessionData, state);
-    const pointer = needsLoginCookie(req);
-    if (pointer) {
-      // The acknowledgement can arrive after logout. Check again before publishing the pointer.
-      const { session, now } = await store.credentials.read(store.prefix + req.sessionID);
-      const attempt = req.session.loginAttempt;
-      if (!attempt || !currentAttempt(session, now, attempt)) throw new Error('Superseded login');
-    }
-    // The provider or session write can outlast the old SID's marker.
-    if (performance.now() >= publishBy) return rejectReplacement();
-    if (pointer) {
-      res.cookie(loginCookieName(store.cookieName, state), 'login.' + req.sessionID + '.' + state, {
-        signed: true,
-        secure: true,
-        httpOnly: true,
-        sameSite: 'none',
-        path: new URL(redirectUri).pathname,
-        maxAge: 600_000,
-      });
-    }
-    loginRedirect(res, url, fresh);
-  } catch {
-    loginRedirect(res, frontendHostname + internalServerErrorPath, false, 303);
+    const authCodeUrl = await msalInstance.getAuthCodeUrl({
+      scopes: ['user.read'],
+      redirectUri: `${frontendHostname}${ssoLoginCallback}`,
+      responseMode: 'form_post',
+    });
+
+    res.redirect(authCodeUrl);
+  } catch (error) {
+    logger.error('Error on SSO Login:', error);
+    next(error);
   }
-}
+};
+
+export default ssoLoginHandler;

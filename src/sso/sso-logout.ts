@@ -4,7 +4,7 @@ import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import RedisService from '../services/redis-service.js';
 import { bounded, storeDeadline } from './cache/redis-credential-store.js';
 import { sessionFailure } from './protected-request.js';
-import { loginRedirect, resumeStrictEntry, sessionSettings } from './renewable-session.js';
+import { sessionSettings } from './renewable-session.js';
 
 // Permission cache cleanup is best effort. It cannot keep the locally revoked login alive.
 async function clearPermissions(req: Request, token: string, userState: UserStateConfiguration): Promise<void> {
@@ -24,28 +24,20 @@ export default async function ssoLogout(
   ssoLogoutCallback: string,
   userState: UserStateConfiguration,
 ): Promise<void> {
-  const token = req.session.renewal?.credentials.accessToken;
-  const settings = sessionSettings(req.app);
-  try {
-    if (!settings) throw new Error('SSO unavailable');
-    const { store, origin } = settings;
-    if (resumeStrictEntry(req, res, store)) return;
-    if (store.hasLoadedSession(req.session)) {
-      await bounded(store.revoke(req.sessionID), storeDeadline());
-    } else {
-      // Express discarded the original SID. Never revoke a repaired login or the new anonymous session.
-      const previous: unknown = req.signedCookies[store.cookieName];
-      if (typeof previous === 'string' && previous !== req.sessionID) {
-        const revoked = await store.credentials.retireUnloadedSession(store.prefix + previous, origin, 'logout');
-        if (!revoked) return sessionFailure(req, res, 'unavailable');
-      }
+  const store = sessionSettings(req.app)?.store;
+  if (!store) return sessionFailure(req, res, 'unavailable');
+  const login = req.session.renewal;
+  // Express generates a new ID if it cannot load the MSAL cache. Only trust the original signed cookie.
+  const id: unknown = login ? req.sessionID : req.signedCookies?.[store.cookieName];
+  if (typeof id === 'string' && id) {
+    try {
+      await store.revoke(id, login?.loginContext);
+    } catch {
+      return sessionFailure(req, res, 'unavailable');
     }
-  } catch {
-    return sessionFailure(req, res, 'unavailable');
   }
-
-  if (token) await clearPermissions(req, token, userState);
+  if (login) await clearPermissions(req, login.credentials.accessToken, userState);
   const url = new URL(microsoftUrlWithTenantId + '/oauth2/v2.0/logout');
   url.searchParams.set('post_logout_redirect_uri', ssoLogoutCallback);
-  loginRedirect(res, url.href);
+  res.redirect(url.href);
 }

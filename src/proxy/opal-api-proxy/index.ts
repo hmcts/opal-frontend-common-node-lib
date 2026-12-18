@@ -2,7 +2,6 @@ import { Router, type Request, type Response } from 'express';
 import {
   canDispatch,
   isWrite,
-  LOGIN_HEADER,
   proxyCredential,
   requireCredential,
   SESSION_HEADER,
@@ -376,7 +375,6 @@ const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilli
   });
   router.use(requireCredential);
   router.use((req, _res, next) => {
-    delete req.headers[LOGIN_HEADER];
     delete req.headers[SESSION_HEADER];
     delete req.headers.authorization;
     // Node has handled 100-continue. Forwarding Expect would suppress httpxy's proxyReq hook.
@@ -426,7 +424,6 @@ const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilli
         }
       },
       proxyRes: (proxyRes, req, res) => {
-        delete proxyRes.headers[LOGIN_HEADER];
         delete proxyRes.headers[SESSION_HEADER];
         if (sendNormalisedGatewayResponse(proxyRes, req, res, opalApiTarget)) {
           return;

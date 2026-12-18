@@ -191,12 +191,13 @@ export function captureCredentials(
   const usable = expiresAtMs > now && msalExpiry > Math.round(now / 1000) * 1000;
   // Renewal keeps the rotated grant. The Redis owner checks the bearer before publishing it.
   if (!previous && !usable) throw new CredentialError('sign-in');
+  const renewalMarginMs = Math.min(300_000, Math.max(0, expiresAtMs - now) / 2);
   return {
     homeAccountId: account.homeAccountId,
     tenantId,
     accessToken,
     cache,
     expiresAtMs,
-    renewAtMs: Math.min(expiresAtMs - 300_000, refreshOn?.getTime() ?? Infinity),
+    renewAtMs: Math.min(expiresAtMs - renewalMarginMs, refreshOn?.getTime() ?? Infinity),
   };
 }

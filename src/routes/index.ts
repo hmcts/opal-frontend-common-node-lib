@@ -15,8 +15,7 @@ import ssoLogoutCallback from '../sso/sso-logout-callback.js';
 import OpalUserServiceConfig from '../interfaces/opal-user-service-config.js';
 import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { getUserState } from '../user-state/index.js';
-import { configureRenewal, parseSsoCookies } from '../sso/renewable-session.js';
-import { requireCredential } from '../sso/protected-request.js';
+import { configureRenewal } from '../sso/renewable-session.js';
 
 export interface EnableRoutesOptions {
   app: Application;
@@ -61,19 +60,13 @@ export class Routes {
       routesConfiguration.microsoftUrl,
     );
 
-    // Express would otherwise run the state-changing GET handlers for HEAD.
-    app.head([ssoConfiguration.login, ssoConfiguration.logout], (req, res) => {
-      Reflect.deleteProperty(req, 'session');
-      res.set('Cache-Control', 'no-store').sendStatus(204);
-    });
-
     // LOGIN
-    app.get(ssoConfiguration.login, parseSsoCookies, (req: Request, res: Response) =>
-      ssoLogin(req, res, confidentialClient, routesConfiguration),
+    app.get(ssoConfiguration.login, (req: Request, res: Response, next: NextFunction) =>
+      ssoLogin(res, next, confidentialClient, routesConfiguration.frontendHostname, ssoConfiguration.loginCallback),
     );
 
     // LOGIN CALLBACK
-    app.post(ssoConfiguration.loginCallback, parseSsoCookies, (req: Request, res: Response) =>
+    app.post(ssoConfiguration.loginCallback, (req: Request, res: Response) =>
       ssoLoginCallback({
         req,
         res,
@@ -85,8 +78,11 @@ export class Routes {
       }),
     );
 
+    // HEAD must not revoke a renewable session.
+    app.head(ssoConfiguration.logout, (_req, res) => res.sendStatus(204));
+
     // LOGOUT
-    app.get(ssoConfiguration.logout, parseSsoCookies, (req: Request, res: Response) =>
+    app.get(ssoConfiguration.logout, (req: Request, res: Response) =>
       ssoLogout(
         req,
         res,
@@ -139,7 +135,7 @@ export class Routes {
     opalUserServiceConfig: OpalUserServiceConfig,
     opalUserServiceUrl: string,
   ): void {
-    app.get(userStateConfiguration.routePath, requireCredential, (req: Request, res: Response) =>
+    app.get(userStateConfiguration.routePath, (req: Request, res: Response) =>
       getUserState({
         app,
         opalUserServiceConfig,

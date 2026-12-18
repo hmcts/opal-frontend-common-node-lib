@@ -29,18 +29,14 @@ Ensure you have the following installed:
 
 The Application Insights integration test uses the `openssl` command to generate a temporary certificate for local telemetry ingestion.
 
-The SSO tests use a disposable Redis instance on loopback. Set `OPAL_TEST_REDIS_PORT` to its port. The tests write and delete temporary sessions, so use a dedicated instance. One way to run the suite locally is shown below.
+The SSO tests write and delete sessions in Redis. Use a dedicated local instance and set `OPAL_TEST_REDIS_PORT` to its port.
 
 ```sh
 redis_id=$(docker run --rm -d -p 127.0.0.1::6379 redis:8-alpine)
 export OPAL_TEST_REDIS_PORT=$(docker port "$redis_id" 6379/tcp | cut -d: -f2)
 corepack yarn test
-# Optional browser checks use a local Chrome binary, OpenSSL and the compiled library.
-CHROME_BIN="$(command -v google-chrome)" LOG_LEVEL=OFF node --test test/sso/browser-login.mjs
 docker stop "$redis_id"
 ```
-
-The browser checks use disposable HTTPS origins, two server instances and a simulated identity provider. On macOS set `CHROME_BIN` to the executable inside the Chrome application bundle.
 
 ### Install Dependencies
 
@@ -205,17 +201,13 @@ const appInsights = new AppInsights(sdk);
 
 To reuse a previously started SDK, await `sdk.defaultClient.shutdown()` and call `sdk.dispose()` before passing the module to `AppInsights`.
 
-## Single sign-on
+## Silent token renewal
 
-Enable session storage and CSRF before mounting API proxies, then register `Routes`. With `ssoEnabled` set, provide Redis and a consistent public `frontendHostname`, including any public path prefix. Keep distinct origins and signing secrets for separate applications. Use HTTPS and the same session and CSRF secrets on every instance of an application. The existing stub flow continues to work when SSO is disabled.
+With `ssoEnabled`, configure Redis session storage and the same public `frontendHostname` on each instance. The library stores the serialised MSAL cache in the existing Express session. Restrict access to Redis and its backups because the cache contains credentials. Users whose sessions contain only an access token must sign in again after deployment.
 
-With SSO enabled, the common Node library owns the Express session. Store application data separately. The session ID and CSRF cookies last for the browser session. Only stub sessions use `SessionStorageConfiguration.maxAge`.
+Node renews tokens when needed during authentication checks, user-state lookups and protected API requests. Renewable sessions return `null` for both `expiry` and `warningThresholdInMilliseconds`. SSO uses a browser-session cookie. Stub sessions still honour `SessionStorageConfiguration.maxAge`.
 
-New interactive logins store MSAL's serialised cache in the server-side Express session. Redis readers can access credentials. Restrict access to session data, logs and backups. A protected request can renew an expired access token before dispatch without a browser reload. Renewal still depends on a live browser session, Redis and Entra policy. The login callback and successful authentication GETs issue a single CSRF cookie bound to the session. Verify the session store permits the single-key Lua script to read and limit the TTL with `PTTL` and `PEXPIREAT`.
-
-The SSO routes supply the optional `isLoginCurrent` check on `HandleCheckUserOptions`. This lets a pending sign-in stop before a new User Service request if logout, a newer sign-in or a disconnect intervenes. Existing callers can continue to omit it. HEAD requests to the SSO login and logout entry routes return 204.
-
-**Consumer migration.** Pin the first successful `X-Opal-Login` value for the current page and send it on protected requests. Renewable writes require this header. Their session expiry and warning threshold are both null. Users with access-only SSO sessions must sign in again after deployment, even if their access token is still valid. Deploy compatible servers and clients together and drain older instances before enabling the new flow. See the [SSO flow](src/sso/README.md) and [proxy response contract](src/proxy/opal-api-proxy/README.md).
+See the [SSO handlers](src/sso/README.md) and [proxy response contract](src/proxy/opal-api-proxy/README.md) for how renewal works and how to handle `X-Opal-Session` responses.
 
 ## Strict option for Content Security Policy
 

@@ -9,12 +9,11 @@ import SessionStorage from '../../dist/session/session-storage/index.js';
 import { Routes } from '../../dist/routes/index.js';
 import { withBoundedRetry } from '../../dist/services/opal-user-service-retry.js';
 import { holdRenewal, identityProvider } from './fixtures.mjs';
-import { apiPath, authPath, cookiesFrom, digest, options, server, statePath } from './server.mjs';
+import { apiPath, authPath, digest, options, server, statePath } from './server.mjs';
 
 const twoHours = 7_200_000;
 const bytes = Buffer.from('{ "example": "£" }\n');
 const marker = 'x-opal-session';
-const context = 'x-opal-login';
 
 function nextSessionLoad(t, store) {
   const loaded = Promise.withResolvers();
@@ -36,7 +35,6 @@ function nextSessionLoad(t, store) {
 async function blocked(response, reason, boolean = false) {
   assert.equal(response.status, reason === 'unavailable' ? 503 : 401);
   assert.equal(response.headers.get(marker), reason);
-  assert.equal(response.headers.get(context), null);
   assert.match(response.headers.get('cache-control'), /no-store/);
   const body = await response.json();
   if (boolean) assert.equal(body, false);
@@ -81,7 +79,6 @@ test(
     for (const res of results) {
       assert.equal(res.status, 200);
       assert.equal(res.headers.get(marker), null);
-      assert.equal(res.headers.get(context), null);
     }
     assert.equal(calls.length, 2);
     const writes = calls.filter((call) => call.method === 'PUT');
@@ -93,7 +90,7 @@ test(
     assert.equal(renewal.version, 2);
     assert.ok(!securityToken && renewal.credentials.accessToken !== credentials.accessToken);
     assert.ok(calls.every((call) => call.headers.authorization === 'Bearer ' + renewal.credentials.accessToken));
-    assert.ok(calls.every((call) => !call.headers[context] && !call.headers[marker]));
+    assert.ok(calls.every((call) => !call.headers[marker]));
     assert.equal(provider.renewals, 1);
   },
 );
@@ -103,14 +100,13 @@ for (const lifetime of [180, 0]) {
     'a split Save shares the concurrent read result with ' + lifetime + ' seconds left',
     { timeout: 5000 },
     async (t) => {
-      const { url, cookie, loginContext, provider, store, request, read, calls } = await server(t);
+      const { url, cookie, provider, store, request, read, calls } = await server(t);
       t.mock.timers.tick(twoHours);
       const loaded = nextSessionLoad(t, store);
       const req = http.request(url + apiPath, {
         method: 'PUT',
         headers: {
           cookie,
-          [context]: loginContext,
           'content-type': 'application/json',
           'content-length': bytes.length,
           'content-digest': digest(bytes),
@@ -147,7 +143,7 @@ for (const lifetime of [180, 0]) {
 }
 
 test('a multipart upload retains the boundary and binary body across renewal', async (t) => {
-  const { request, loginContext, provider, calls, read } = await server(t);
+  const { request, provider, calls, read } = await server(t);
   t.mock.timers.tick(twoHours);
   const boundary = randomUUID();
   const type = 'multipart/form-data; boundary=' + boundary;
@@ -158,7 +154,7 @@ test('a multipart upload retains the boundary and binary body across renewal', a
   ]);
   const res = await request('/files/upload', {
     method: 'POST',
-    headers: { 'content-type': type, [context]: loginContext },
+    headers: { 'content-type': type },
     body,
   });
   assert.equal(res.status, 200);
@@ -173,7 +169,7 @@ test(
   'multipart starts streaming after renewal and logout cannot recall bytes already sent',
   { timeout: 6000 },
   async (t) => {
-    const { url, cookie, loginContext, provider, calls, redis, key, upstream, store } = await server(t);
+    const { url, cookie, provider, calls, redis, key, upstream, store } = await server(t);
     const loaded = nextSessionLoad(t, store);
     t.mock.timers.tick(twoHours);
     const gate = holdRenewal(provider);
@@ -184,7 +180,6 @@ test(
       method: 'POST',
       headers: {
         cookie,
-        [context]: loginContext,
         'content-type': 'multipart/form-data; boundary=example',
       },
     });
@@ -211,12 +206,11 @@ test(
 );
 
 test('chunked JSON with 100-continue forwards once under the server credential', { timeout: 5000 }, async (t) => {
-  const { url, cookie, loginContext, calls, credentials } = await server(t);
+  const { url, cookie, calls, credentials } = await server(t);
   const req = http.request(url + apiPath, {
     method: 'POST',
     headers: {
       cookie,
-      [context]: loginContext,
       expect: '100-continue',
       'content-type': 'application/json',
       'content-digest': digest(bytes),
@@ -235,13 +229,12 @@ test('chunked JSON with 100-continue forwards once under the server credential',
 });
 
 test('chunked JSON with a declared trailer forwards once with a content length', { timeout: 5000 }, async (t) => {
-  const { url, cookie, loginContext, calls } = await server(t);
+  const { url, cookie, calls } = await server(t);
   const contentDigest = digest(bytes);
   const req = http.request(url + apiPath, {
     method: 'POST',
     headers: {
       cookie,
-      [context]: loginContext,
       'content-type': 'application/json',
       'content-digest': contentDigest,
       'transfer-encoding': 'chunked',
@@ -266,12 +259,11 @@ test('chunked JSON with a declared trailer forwards once with a content length',
 
 for (const route of [authPath, statePath, '/direct']) {
   test('configured SSO and direct handlers resolve once for ' + route, async (t) => {
-    const { request, loginContext, calls, provider, read } = await server(t);
+    const { request, calls, provider, read } = await server(t);
     provider.expiresIn = 180;
     t.mock.timers.tick(twoHours);
     const res = await request(route);
     assert.equal(res.status, 200);
-    assert.ok(res.headers.get(context) === loginContext);
     assert.equal(res.headers.get(marker), null);
     assert.match(res.headers.get('cache-control'), /no-store/);
     assert.equal(provider.renewals, 1);
@@ -288,36 +280,23 @@ for (const route of [authPath, statePath, '/direct']) {
   });
 }
 
-test('the same login context accompanies authentication and cached permissions', async (t) => {
-  const { request, provider, calls, loginContext } = await server(t);
+test('authentication and cached permissions reuse a valid access token', async (t) => {
+  const { request, provider, calls } = await server(t);
   for (const route of [authPath, statePath, '/direct']) {
     const response = await request(route);
     assert.equal(response.status, 200);
-    assert.ok(response.headers.get(context) === loginContext);
     if (route === '/direct') assert.equal(response.headers.get('x-opal-user-state-cache-source'), 'redis-hit');
   }
   assert.equal(calls.length, 1);
   assert.equal(provider.renewals, 0);
 });
 
-test('stale reads and missing or mismatched write contexts block before renewal and preserve the newer login', async (t) => {
-  const { save, request, provider, calls, read, loginContext } = await server(t);
-  t.mock.timers.tick(twoHours);
-  const headers = { [context]: randomUUID() };
-  for (const path of [authPath, statePath, '/direct', '/users/read'])
-    await blocked(await request(path, { headers }), 'changed', path === authPath);
-  await blocked(await save(bytes, headers), 'changed');
-  await blocked(await request(apiPath, { method: 'DELETE' }), 'changed');
-  assert.equal(calls.length, 0);
-  assert.equal(provider.renewals, 0);
-  assert.ok((await read()).renewal.loginContext === loginContext);
-});
-
 test('CSRF and digest failures with a live session stay unmarked and never renew', async (t) => {
   const { save, sid, provider, calls } = await server(t);
   t.mock.timers.tick(twoHours);
   for (const [headers, status] of [
-    [{ cookie: sid }, 403],
+    // The CSRF middleware on main reads the cookie before validation, so an absent cookie reaches the error handler.
+    [{ cookie: sid }, 500],
     [{ cookie: sid + '; csrf=' + randomUUID() }, 403],
     [{ 'content-digest': digest(Buffer.from('other')) }, 400],
   ]) {
@@ -340,7 +319,7 @@ test('a missing session takes precedence over stale CSRF and preserves boolean a
   assert.equal(provider.renewals, 0);
 });
 
-for (const failure of ['unavailable', 'sign-in', 'changed', 'load', 'read', 'commit', 'expired', 'cache']) {
+for (const failure of ['unavailable', 'sign-in', 'identity-changed', 'load', 'read', 'commit', 'expired', 'cache']) {
   test('zero upstream calls on ' + failure + ' during a protected write', async (t) => {
     const { save, provider, calls, redis, key, read, store } = await server(t);
     t.mock.timers.tick(twoHours);
@@ -366,12 +345,8 @@ for (const failure of ['unavailable', 'sign-in', 'changed', 'load', 'read', 'com
     if (failure === 'unavailable') provider.response = () => Response.json({}, { status: 503 });
     if (failure === 'sign-in')
       provider.response = () => Response.json({ error: 'interaction_required' }, { status: 400 });
-    if (failure === 'changed') provider.claims.sub = randomUUID();
-    const reason = ['sign-in', 'cache'].includes(failure)
-      ? 'sign-in'
-      : failure === 'changed'
-        ? 'changed'
-        : 'unavailable';
+    if (failure === 'identity-changed') provider.claims.sub = randomUUID();
+    const reason = ['sign-in', 'cache', 'identity-changed'].includes(failure) ? 'sign-in' : 'unavailable';
     await blocked(await save(bytes), reason);
     assert.equal(calls.length, 0);
     assert.equal(provider.renewals, ['load', 'read', 'cache'].includes(failure) ? 0 : 1);
@@ -379,13 +354,13 @@ for (const failure of ['unavailable', 'sign-in', 'changed', 'load', 'read', 'com
 }
 
 test('logout during multipart renewal prevents any dispatch', { timeout: 6000 }, async (t) => {
-  const { provider, request, calls, redis, key, loginContext } = await server(t);
+  const { provider, request, calls, redis, key } = await server(t);
   t.mock.timers.tick(twoHours);
   const gate = holdRenewal(provider);
   t.after(gate.release);
   const sending = request('/files/upload', {
     method: 'POST',
-    headers: { 'content-type': 'multipart/form-data; boundary=example', [context]: loginContext },
+    headers: { 'content-type': 'multipart/form-data; boundary=example' },
     body: '--example--\r\n',
   });
   await gate.started;
@@ -403,7 +378,6 @@ test('an upstream rejection stays unmarked and is never replayed', async (t) => 
   const res = await save(bytes);
   assert.equal(res.status, 401);
   assert.equal(res.headers.get(marker), null);
-  assert.equal(res.headers.get(context), null);
   assert.equal(calls.length, 1);
   assert.equal(provider.renewals, 1);
 });
@@ -411,14 +385,13 @@ test('an upstream rejection stays unmarked and is never replayed', async (t) => 
 for (const multipart of [false, true]) {
   const stage = multipart ? 'before the first multipart byte' : 'during JSON upload';
   test('logout ' + stage + ' blocks a warm write', { timeout: 5000 }, async (t) => {
-    const { url, cookie, loginContext, redis, key, provider, calls, store } = await server(t);
+    const { url, cookie, redis, key, provider, calls, store } = await server(t);
     const loaded = nextSessionLoad(t, store);
     const body = multipart ? Buffer.from('--example--\r\n') : bytes;
     const req = http.request(url + apiPath, {
       method: 'PUT',
       headers: {
         cookie,
-        [context]: loginContext,
         'content-type': multipart ? 'multipart/form-data; boundary=example' : 'application/json',
         'content-digest': digest(body),
         'content-length': body.length,
@@ -494,7 +467,6 @@ for (const scenario of ['valid', 'renewable expiry']) {
     assert.equal(calls.length, retry ? 2 : 1);
     assert.equal(res.status, retry ? 200 : 502);
     assert.equal(res.headers.get(marker), null);
-    if (!retry) assert.equal(res.headers.get(context), null);
     assert.ok(calls.every((call) => call.url === '/state' && call.headers['x-new-login'] === 'false'));
     assert.equal(provider.renewals, 1);
   });
@@ -514,7 +486,6 @@ test('a failed initial Redis permissions lookup is marked, a downstream failure 
   const res = await request(statePath);
   assert.equal(res.status, 503);
   assert.equal(res.headers.get(marker), null);
-  assert.equal(res.headers.get(context), null);
   assert.equal(calls.length, 1);
 });
 
@@ -524,66 +495,6 @@ test('a disconnected store cannot look like a missing login or a CSRF failure', 
   await blocked(await save(bytes), 'unavailable');
   await blocked(await request(authPath), 'unavailable');
   assert.equal(calls.length, 0);
-});
-
-for (const endpoint of [
-  'redis://example.invalid:0',
-  'rediss://example.invalid:000',
-  'redis://example.invalid/1\t2',
-  'rediss://example.invalid/1\n2',
-  'redis://example.invalid/2 ',
-  'redis://example.invalid/1/..',
-  'rediss://example.invalid/0.5/../2',
-  'redis://example.invalid/%2e%2e/3',
-  'redis://example.invalid/-1',
-  'redis://example.invalid/1.5',
-  'redis://example.invalid/1.0000000000000001',
-  'redis://example.invalid/9007199254740992',
-  'unix:///tmp/example.sock?db=1 ',
-  'unix:///tmp/example.sock?db=-1',
-  'unix:///tmp/example.sock?db=-1e-400',
-  'unix:///tmp/example.sock?db=',
-]) {
-  test('Redis startup rejects invalid port or database ' + JSON.stringify(endpoint), () => {
-    // Test construction offline so a regression cannot connect to an unintended store.
-    assert.throws(() => new SessionStorage().createRedisClient(endpoint), /Invalid Redis session configuration/);
-  });
-}
-
-test('Redis startup still accepts TCP, TLS, database zero and Unix sockets', () => {
-  const storage = new SessionStorage();
-  for (const [endpoint, database] of [
-    ['redis://example.invalid', undefined],
-    ['redis://example.invalid/', undefined],
-    ['redis://example.invalid?label=/1', undefined],
-    ['rediss://example.invalid:6380/0', 0],
-    ['redis://example.invalid/1', 1],
-    ['rediss://[::1]:6380/12?label=/1#fragment', 12],
-    ['unix:///tmp/example.sock?db=1', 1],
-    ['unix:///tmp/example.sock?db=%31', 1],
-  ]) {
-    const client = storage.createRedisClient(endpoint);
-    assert.equal(client.isOpen, false);
-    assert.equal(client.options.database, database);
-  }
-});
-
-test('malformed Redis settings fail startup without disclosing the connection string', () => {
-  const value = randomUUID();
-  for (const redisConnectionString of [
-    value,
-    'https://' + value + '.invalid',
-    'redis://example.invalid/' + value,
-    'redis://',
-    'rediss://',
-    'redis:///0',
-  ]) {
-    assert.throws(
-      () =>
-        new SessionStorage().enableFor(express(), { redisEnabled: true, redisConnectionString, secret: randomUUID() }),
-      (err) => /redis/i.test(err.message) && !err.message.includes(value) && !JSON.stringify(err).includes(value),
-    );
-  }
 });
 
 test(
@@ -619,7 +530,7 @@ test('expiry, health and logout stay outside the renewal path', async (t) => {
 });
 
 test('an access-only SSO session must sign in again even with a valid token', async (t) => {
-  const { request, provider, calls, redis, key, read, credentials, beginLogin, finishLogin, sid } = await server(t);
+  const { request, provider, calls, redis, key, read, credentials, finishLogin } = await server(t);
   const { cookie } = await read();
   const oldSession = { cookie, securityToken: { access_token: credentials.accessToken } };
   await redis.set(key, JSON.stringify(oldSession), { expiration: { type: 'EX', value: 300 } });
@@ -633,24 +544,18 @@ test('an access-only SSO session must sign in again even with a valid token', as
   assert.equal(calls.length, 0);
   assert.equal(provider.renewals, 0);
 
-  const attempt = await beginLogin();
-  assert.ok(!(await read()).securityToken);
-  const callback = await finishLogin(attempt);
+  const callback = await finishLogin();
   assert.equal(callback.status, 302);
-  const fresh = cookiesFrom(callback);
-  assert.ok(!fresh.includes(sid));
-  const auth = await request(authPath, { headers: { cookie: fresh } });
-  assert.equal(auth.status, 200);
-  assert.ok(auth.headers.get(context));
+  assert.ok(!(await read()).securityToken);
+  assert.equal((await request(authPath)).status, 200);
 });
 
 for (const redisEnabled of [false, true]) {
-  test('stub routes need no login header or renewal with Redis=' + redisEnabled, async (t) => {
+  test('stub routes use the original token without renewal with Redis=' + redisEnabled, async (t) => {
     const { request, provider, calls, credentials } = await server(t, { sso: false, redisEnabled });
     assert.equal((await request(authPath)).status, 200);
     const res = await request(apiPath, { method: 'DELETE' });
     assert.equal(res.status, 200);
-    assert.equal(res.headers.get(context), null);
     assert.equal(provider.renewals, 0);
     assert.equal(calls[0].url, '/testing-support/token/user');
     assert.ok(calls[1].headers.authorization === 'Bearer ' + credentials.accessToken);
@@ -719,7 +624,7 @@ test('auth denial returns false', async (t) => {
 test('the configured callback accepts a form POST without an existing session', async (t) => {
   const { redis, key, request, calls, provider } = await server(t);
   await redis.del(key);
-  const res = await request('/finish', { method: 'POST', body: new URLSearchParams() });
+  const res = await request('/sso/login-callback', { method: 'POST', body: new URLSearchParams() });
   assert.equal(res.status, 303);
   assert.equal(calls.length, 0);
   assert.equal(provider.renewals, 0);

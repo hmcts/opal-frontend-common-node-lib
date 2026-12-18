@@ -5,13 +5,7 @@ import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { getUserStateFromUserService } from '../services/opal-user-service.js';
 import RedisService from '../services/redis-service.js';
 import { sessionSettings } from '../sso/renewable-session.js';
-import {
-  canDispatch,
-  dispatchBlockReason,
-  LOGIN_HEADER,
-  requestCredential,
-  sessionFailure,
-} from '../sso/protected-request.js';
+import { canDispatch, dispatchBlockReason, requestCredential, sessionFailure } from '../sso/protected-request.js';
 import {
   getCachedUserStateForAccessToken,
   USER_STATE_CACHE_FAILURE_MESSAGE,
@@ -86,7 +80,7 @@ export async function getUserState({
 
   const credential = await requestCredential(req, res);
   if (!credential || !canDispatch(req, res, credential)) return;
-  const { bearer: accessToken, loginContext } = credential;
+  const { bearer: accessToken } = credential;
 
   const cachedUserState = await getCachedUserStateForAccessToken({
     accessToken,
@@ -99,7 +93,6 @@ export async function getUserState({
   switch (cachedUserState.status) {
     case 'hit':
       logger.info('User state cache hit');
-      if (loginContext) res.set(LOGIN_HEADER, loginContext);
       setUserStateCacheHeaders(res, cachedUserState, 'redis-hit');
       res.status(200).json(cachedUserState.userState);
       return;
@@ -144,7 +137,6 @@ export async function getUserState({
     switch (repopulatedUserState.status) {
       case 'hit':
         logger.info('Repopulated user state cache hit');
-        if (loginContext) res.set(LOGIN_HEADER, loginContext);
         setUserStateCacheHeaders(res, repopulatedUserState, 'redis-repopulated');
         res.status(200).json(repopulatedUserState.userState);
         return;

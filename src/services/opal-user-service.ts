@@ -32,7 +32,6 @@ export interface HandleCheckUserOptions {
   app: Application;
   redisService?: RedisService;
   userStateConfiguration: UserStateConfiguration;
-  isLoginCurrent?: () => Promise<boolean>;
 }
 
 const RETRYABLE_AXIOS_ERROR_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED']);
@@ -127,29 +126,25 @@ async function checkUserExists(
   accessToken: string,
   config: OpalUserServiceConfiguration,
   options?: HandleCheckUserOptions,
-): Promise<UserCheckResult | null> {
+): Promise<UserCheckResult> {
   const cachedUserResult = await getCachedUserCheckResult(accessToken, options);
-  const isCurrent = options?.isLoginCurrent;
+
   if (cachedUserResult) {
-    if (cachedUserResult.status === 200 && isCurrent && !(await isCurrent())) return null;
     return cachedUserResult;
   }
 
   try {
     logger.info('Checking user state with opal-user-service');
-    const response = await withBoundedRetry(
-      async () => {
-        // Cache lookup and retry backoff can both outlast the initiating login.
-        if (isCurrent && !(await isCurrent())) return null;
-        return axios.get<UserStateCheckResponseData>(`${opalUserServiceTarget}${config.userStateUrl}`, {
+    const response = await withBoundedRetry<AxiosResponse<UserStateCheckResponseData>>(
+      () =>
+        axios.get<UserStateCheckResponseData>(`${opalUserServiceTarget}${config.userStateUrl}`, {
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
             'X-New-Login': 'true',
           },
           timeout: config.timeoutInMilliseconds,
-        });
-      },
+        }),
       {
         maxAttempts: config.retryAttempts,
         delayMs: config.retryDelayInMilliseconds,
@@ -157,7 +152,6 @@ async function checkUserExists(
       },
     );
 
-    if (!response) return null;
     return {
       status: response.status,
       user_id: response.data?.user_id,
@@ -308,37 +302,6 @@ async function updateUser(
   }
 }
 
-async function handleUserConflict(
-  opalUserServiceTarget: string,
-  accessToken: string,
-  config: OpalUserServiceConfiguration,
-  userResult: UserCheckResult,
-  options?: HandleCheckUserOptions,
-): Promise<boolean> {
-  logger.info('User conflict detected, attempting to update user');
-  if (!userResult.user_id) {
-    logger.error('Cannot update user: userId not available');
-    return false;
-  }
-
-  if (!userResult.version) {
-    logger.error('Cannot update user: version not available');
-    return false;
-  }
-
-  if (options?.isLoginCurrent && !(await options.isLoginCurrent())) return false;
-  const updateResult = await updateUser(
-    opalUserServiceTarget,
-    accessToken,
-    config,
-    userResult.user_id,
-    userResult.version,
-  );
-  if (updateResult) logger.info('User successfully updated');
-  else logger.error('Failed to update user');
-  return updateResult;
-}
-
 /**
  * Handles user validation and management after successful SSO login
  * @param opalUserServiceTarget - The base URL of the opal-user-service
@@ -352,7 +315,6 @@ export async function handleCheckUser(
   options?: HandleCheckUserOptions,
 ): Promise<boolean> {
   const userResult = await checkUserExists(opalUserServiceTarget, accessToken, config, options);
-  if (!userResult) return false;
 
   switch (userResult.status) {
     case 200:
@@ -361,7 +323,6 @@ export async function handleCheckUser(
 
     case 404: {
       logger.info('User not found, attempting to add user');
-      if (options?.isLoginCurrent && !(await options.isLoginCurrent())) return false;
       const addResult = await addUser(opalUserServiceTarget, accessToken, config);
       if (addResult) {
         logger.info('User successfully added');
@@ -372,8 +333,33 @@ export async function handleCheckUser(
       }
     }
 
-    case 409:
-      return handleUserConflict(opalUserServiceTarget, accessToken, config, userResult, options);
+    case 409: {
+      logger.info('User conflict detected, attempting to update user');
+      if (!userResult.user_id) {
+        logger.error('Cannot update user: userId not available');
+        return false;
+      }
+
+      if (!userResult.version) {
+        logger.error('Cannot update user: version not available');
+        return false;
+      }
+
+      const updateResult = await updateUser(
+        opalUserServiceTarget,
+        accessToken,
+        config,
+        userResult.user_id,
+        userResult.version,
+      );
+      if (updateResult) {
+        logger.info('User successfully updated');
+        return true;
+      } else {
+        logger.error('Failed to update user');
+        return false;
+      }
+    }
 
     default:
       logger.error('Error during user validation', { status: userResult.status });

@@ -11,20 +11,11 @@ The format is based on Keep a Changelog and this project follows semantic versio
   script into an SSR document. Existing consumers are unaffected unless they call the helper.
 
 ### Changed
-- **Breaking SSO migration.** Enable Redis session storage and CSRF before the proxies and register a consistent
-  public frontend URL. Pin the login context returned by authentication or user state and send `X-Opal-Login`
-  on protected writes. Handle null expiry and the local `X-Opal-Session` failure reasons. Deploy compatible
-  consumers and servers together. Real SSO uses browser-session cookies even when `maxAge` is set.
-  Store application data separately from the SSO session. Users with access-only sessions must sign in
+- **SSO migration.** SSO now requires Redis. Users whose sessions contain only an access token must sign in
   again after deployment. Stub login is unchanged.
-- Store the serialised MSAL cache in the Express session and renew before dispatch. Bind interactive sign-in to
-  single-use state, rotate the session and CSRF cookies together, and revoke locally before Entra logout.
-  Strict, Lax and omitted SameSite policies use a signed cookie per login attempt on HTTPS. SameSite=None uses the existing session cookie.
-  The login callback and successful authentication checks issue the same configured CSRF cookie.
-  Check the live login and account for Redis reply time before each User Service request, including retries
-  and account changes. Stop disconnected callbacks before replacing an active session. Protect fresh sign-ins
-  from delayed anonymous responses after logout and allow interactive recovery from an unreadable MSAL cache.
-  HEAD checks on the SSO login and logout entry routes return 204 and leave the session alone.
+- Store the MSAL cache in the existing Express session and silently renew access tokens before protected requests.
+  Renewable sessions return null expiry and warning values. The `X-Opal-Session` response header distinguishes
+  required sign-in (401) from temporary unavailability (503).
 - Upgrade server monitoring to Application Insights 3.x and require Node.js 24.22.1+ (24.x) or 26.12.1+ (26.x).
 - Preserve proxy and SSO operation IDs with Application Insights 3.x. Extended performance metrics are unavailable in the new SDK.
 - Omit incoming query strings from HTTP spans and preserve array-form headers on outgoing requests.
