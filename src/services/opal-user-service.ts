@@ -308,6 +308,37 @@ async function updateUser(
   }
 }
 
+async function handleUserConflict(
+  opalUserServiceTarget: string,
+  accessToken: string,
+  config: OpalUserServiceConfiguration,
+  userResult: UserCheckResult,
+  options?: HandleCheckUserOptions,
+): Promise<boolean> {
+  logger.info('User conflict detected, attempting to update user');
+  if (!userResult.user_id) {
+    logger.error('Cannot update user: userId not available');
+    return false;
+  }
+
+  if (!userResult.version) {
+    logger.error('Cannot update user: version not available');
+    return false;
+  }
+
+  if (options?.isLoginCurrent && !(await options.isLoginCurrent())) return false;
+  const updateResult = await updateUser(
+    opalUserServiceTarget,
+    accessToken,
+    config,
+    userResult.user_id,
+    userResult.version,
+  );
+  if (updateResult) logger.info('User successfully updated');
+  else logger.error('Failed to update user');
+  return updateResult;
+}
+
 /**
  * Handles user validation and management after successful SSO login
  * @param opalUserServiceTarget - The base URL of the opal-user-service
@@ -341,34 +372,8 @@ export async function handleCheckUser(
       }
     }
 
-    case 409: {
-      logger.info('User conflict detected, attempting to update user');
-      if (!userResult.user_id) {
-        logger.error('Cannot update user: userId not available');
-        return false;
-      }
-
-      if (!userResult.version) {
-        logger.error('Cannot update user: version not available');
-        return false;
-      }
-
-      if (options?.isLoginCurrent && !(await options.isLoginCurrent())) return false;
-      const updateResult = await updateUser(
-        opalUserServiceTarget,
-        accessToken,
-        config,
-        userResult.user_id,
-        userResult.version,
-      );
-      if (updateResult) {
-        logger.info('User successfully updated');
-        return true;
-      } else {
-        logger.error('Failed to update user');
-        return false;
-      }
-    }
+    case 409:
+      return handleUserConflict(opalUserServiceTarget, accessToken, config, userResult, options);
 
     default:
       logger.error('Error during user validation', { status: userResult.status });

@@ -31,18 +31,35 @@ function cookieDeadline(expires: SessionData['cookie']['expires']): number {
   return expires ? new Date(expires).getTime() : 0;
 }
 
+// Lost-reply reconciliation compares Redis JSON. Dates become strings, undefined
+// fields disappear and Express cookies supply their persisted attributes via toJSON.
+function redisSnapshot(value: object): object {
+  const json = JSON.stringify(value);
+  return JSON.parse(json);
+}
+
 function copyFields(session: SessionData): Fields {
   const entries = Object.entries(session).filter(
     ([name]) => name !== 'renewal' && name !== 'cookie' && name !== 'loginAttempt',
   );
-  // Compare the same JSON representation Redis will return after a lost reply.
-  return JSON.parse(JSON.stringify(Object.fromEntries(entries))) as Fields;
+  return redisSnapshot(Object.fromEntries(entries)) as Fields;
 }
 
 function copyField(target: object, source: Fields, name: string): void {
   if (Object.hasOwn(source, name))
     Object.defineProperty(target, name, { value: source[name], enumerable: true, configurable: true });
   else Reflect.deleteProperty(target, name);
+}
+
+function canUpdateSession(
+  live: SessionData,
+  key: string,
+  origin: string | undefined,
+  login: RenewableLogin | undefined,
+): boolean {
+  if (!origin || (live.loginAttempt && live.loginAttempt.origin !== origin)) return false;
+  if (!login) return !live.renewal;
+  return login.origin === origin && matches(live.renewal, { key, origin, loginContext: login.loginContext });
 }
 
 function mergeChanges(live: SessionData, before: Fields, after: Fields, attempted?: Fields): void {
@@ -135,8 +152,7 @@ export class RenewalSessionStore extends RedisStore {
     const key = this.prefix + id;
     const origin = this.origin;
     const after = operation === 'save' ? copyFields(session) : undefined;
-    // Express cookies expose their persisted fields through toJSON, including the expiry.
-    const initialCookie = state.needsInsert && after ? JSON.parse(JSON.stringify(session.cookie)) : undefined;
+    const initialCookie = state.needsInsert && after ? redisSnapshot(session.cookie) : undefined;
     const expires = structuredClone(session.cookie.expires ?? null);
     const requestedDeadline = cookieDeadline(expires);
     const validOnEntry = requestedDeadline > Date.now();
@@ -156,16 +172,11 @@ export class RenewalSessionStore extends RedisStore {
       return;
     }
     const { fields, attempted, attemptedCookieDeadline } = state;
+    const saveWithoutRoll = after ? 'save' : undefined;
     const saved = await this.credentials.update(
       key,
       (live) => {
-        if (!origin || (live.loginAttempt && live.loginAttempt.origin !== origin)) return;
-        if (
-          login
-            ? login.origin !== origin || !matches(live.renewal, { key, origin, loginContext: login.loginContext })
-            : live.renewal
-        )
-          return;
+        if (!canUpdateSession(live, key, origin, login)) return;
         const attemptOnly = live.loginAttempt && !live.renewal && !live.securityToken;
         if (after) {
           mergeChanges(live, fields, after, attempted);
@@ -174,15 +185,16 @@ export class RenewalSessionStore extends RedisStore {
         // Ordinary activity cannot restore credentials or roll an unfinished sign-in beyond its deadline.
         if (attemptOnly) {
           delete live.securityToken;
-          return after ? 'save' : undefined;
+          return saveWithoutRoll;
         }
         // Express can recalculate originalMaxAge during a roll. Compare the actual deadlines instead.
         const liveDeadline = cookieDeadline(live.cookie.expires);
         // A lost reply can leave this request's own roll in Redis. A later roll still wins.
         if (liveDeadline === attemptedCookieDeadline) state.cookieDeadline = liveDeadline;
         delete state.attemptedCookieDeadline;
-        if (liveDeadline > requestedDeadline && (operation === 'touch' || liveDeadline > state.cookieDeadline))
-          return after ? 'save' : undefined;
+        if (liveDeadline > requestedDeadline && (operation === 'touch' || liveDeadline > state.cookieDeadline)) {
+          return saveWithoutRoll;
+        }
         const ttl = this.sessionTtl(session, expires);
         // If the cookie expired in flight, let Redis expire it naturally. A rolled save may already be queued.
         if (ttl <= 0) {

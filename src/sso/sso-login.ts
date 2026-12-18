@@ -11,7 +11,7 @@ import {
   loginRedirect,
   needsLoginCookie,
   resumeStrictEntry,
-  sessionLoads,
+  sessionLoad,
   sessionSettings,
 } from './renewable-session.js';
 
@@ -36,7 +36,7 @@ export default async function ssoLoginHandler(
     const previous: unknown = req.signedCookies[store.cookieName];
     if (typeof previous === 'string' && previous !== req.sessionID && !store.hasLoadedSession(req.session)) {
       // Reserve the old SID before waiting on the provider so another late start cannot win.
-      const load = sessionLoads.get(req);
+      const load = sessionLoad(req);
       if (!load) return rejectReplacement();
       publishBy = load.started + retirementSeconds * 1000;
       if (

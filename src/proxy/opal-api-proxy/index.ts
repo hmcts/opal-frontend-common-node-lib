@@ -368,7 +368,7 @@ const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilli
       !req.readableLength
     ) {
       req.once('readable', () => {
-        if (!req.aborted && !res.destroyed) next();
+        if (!req.readableAborted && !res.destroyed) next();
       });
       return;
     }

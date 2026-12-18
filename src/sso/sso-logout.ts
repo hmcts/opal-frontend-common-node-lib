@@ -6,6 +6,17 @@ import { bounded, storeDeadline } from './cache/redis-credential-store.js';
 import { sessionFailure } from './protected-request.js';
 import { loginRedirect, resumeStrictEntry, sessionSettings } from './renewable-session.js';
 
+// Permission cache cleanup is best effort. It cannot keep the locally revoked login alive.
+async function clearPermissions(req: Request, token: string, userState: UserStateConfiguration): Promise<void> {
+  try {
+    const redis = new RedisService();
+    const key = redis.getCacheKey(token, userState.tokenClaim, userState.cacheKeyPrefix);
+    if (key) await bounded(redis.deleteCachedJsonObject(req.app, key), storeDeadline());
+  } catch {
+    Logger.getLogger('sso-logout').warn('Unable to clear user state cache during logout');
+  }
+}
+
 export default async function ssoLogout(
   req: Request,
   res: Response,
@@ -33,16 +44,7 @@ export default async function ssoLogout(
     return sessionFailure(req, res, 'unavailable');
   }
 
-  // Permission cache cleanup is best effort. It cannot keep the locally revoked login alive.
-  if (token) {
-    try {
-      const redis = new RedisService();
-      const key = redis.getCacheKey(token, userState.tokenClaim, userState.cacheKeyPrefix);
-      if (key) await bounded(redis.deleteCachedJsonObject(req.app, key), storeDeadline());
-    } catch {
-      Logger.getLogger('sso-logout').warn('Unable to clear user state cache during logout');
-    }
-  }
+  if (token) await clearPermissions(req, token, userState);
   const url = new URL(microsoftUrlWithTenantId + '/oauth2/v2.0/logout');
   url.searchParams.set('post_logout_redirect_uri', ssoLogoutCallback);
   loginRedirect(res, url.href);

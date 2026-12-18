@@ -19,11 +19,20 @@ export function sessionSettings(app: Application): SessionSettings | undefined {
   return settings.get(app);
 }
 
+const sessionLoads = new WeakMap<Request, { started: number; reparse?: RequestHandler; publishSid?: boolean }>();
+
+export function recordSessionLoad(req: Request, parse: RequestHandler): void {
+  sessionLoads.set(req, { started: performance.now(), reparse: req.cookies ? parse : undefined });
+}
+
+export function sessionLoad(req: Request) {
+  return sessionLoads.get(req);
+}
+
 // An earlier host parser can use a different key. Reparse sign-in and logout cookies
 // with the session key, including Express's secret for res.cookie().
-export const sessionLoads = new WeakMap<Request, { started: number; reparse?: RequestHandler; publishSid?: boolean }>();
 export const parseSsoCookies: RequestHandler = (req, res, next) => {
-  const parse = sessionLoads.get(req)?.reparse;
+  const parse = sessionLoad(req)?.reparse;
   if (!parse) return next();
   Reflect.deleteProperty(req, 'cookies');
   parse(req, res, next);
@@ -48,9 +57,9 @@ export function loginCookieName(name: string, state: string): string {
 export type LoginAttempt = NonNullable<SessionData['loginAttempt']>;
 
 export function currentAttempt(live: SessionData | null, now: number, attempt: LoginAttempt): LoginAttempt | undefined {
-  const current = live?.loginAttempt;
+  if (!live?.loginAttempt) return;
+  const current = live.loginAttempt;
   if (
-    !current ||
     current.state !== attempt.state ||
     current.origin !== attempt.origin ||
     current.expiresAt !== attempt.expiresAt ||
@@ -66,7 +75,7 @@ export function currentAttempt(live: SessionData | null, now: number, attempt: L
 export function loginRedirect(res: Response, location: string, publish = false, status = 302): void {
   res.status(status).set('Cache-Control', 'no-store').location(location);
   if (publish) {
-    const load = sessionLoads.get(res.req);
+    const load = sessionLoad(res.req);
     if (load) load.publishSid = true;
     res.writeHead(status);
   }
@@ -77,7 +86,8 @@ export function loginRedirect(res: Response, location: string, publish = false, 
 function sessionPolicy(req: Request) {
   const policy = req.session.cookie.sameSite;
   // false omits SameSite. Browsers can then apply Lax to a cross-site form POST.
-  return typeof policy === 'string' ? policy.toLowerCase() : policy === true ? 'strict' : 'lax';
+  if (typeof policy === 'string') return policy.toLowerCase();
+  return policy === true ? 'strict' : 'lax';
 }
 
 export function needsLoginCookie(req: Request): boolean {

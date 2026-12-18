@@ -174,6 +174,18 @@ export class RedisCredentialStore {
     return result === 1;
   }
 
+  private applyUpdate(snapshot: Snapshot, action: Update, until: number): Promise<boolean> {
+    if (action === 'retire') return this.write(snapshot, retired, until, retirementSeconds);
+    // Discard the old login without extending either the session or the pending attempt.
+    if (typeof action === 'object' && 'loginAttempt' in action) {
+      return this.write(snapshot, action, until, undefined, action.loginAttempt.expiresAt);
+    }
+    // A TTL-only touch compares the live session without rewriting the MSAL cache.
+    const expiry = typeof action === 'object' ? action : undefined;
+    const value = action === 'delete' || expiry?.ttlOnly ? null : snapshot.session;
+    return this.write(snapshot, value, until, expiry?.ttl);
+  }
+
   async read(key: string, deadline = storeDeadline()): Promise<Snapshot> {
     deadline = Math.min(deadline, storeDeadline());
     const [raw, now] = (await bounded(this.client.eval(readSession, { keys: [key] }), deadline)) as [string, number];
@@ -189,7 +201,7 @@ export class RedisCredentialStore {
     const snapshot = await this.read(key);
     if (snapshot.raw) {
       const { renewal, loginAttempt } = snapshot.session ?? {};
-      if (!renewal || renewal.origin !== origin || validLogin(renewal)) return false;
+      if (renewal?.origin !== origin || validLogin(renewal)) return false;
       if (loginAttempt && loginAttempt.origin !== origin) return false;
     }
     if (action === 'logout') return !snapshot.raw || this.write(snapshot, null);
@@ -241,20 +253,7 @@ export class RedisCredentialStore {
       if (!snapshot.session) return false;
       const action = change(snapshot.session, snapshot.now);
       if (!action) return false;
-      // Five seconds covers the two-second write budget even if this pod drops the reply.
-      if (action === 'retire') {
-        if (await this.write(snapshot, retired, until, retirementSeconds)) return true;
-        continue;
-      }
-      // Discard the old login without extending either the session or the pending attempt.
-      if (typeof action === 'object' && 'loginAttempt' in action) {
-        if (await this.write(snapshot, action, until, undefined, action.loginAttempt.expiresAt)) return true;
-        continue;
-      }
-      // A TTL-only touch compares the live session without rewriting the MSAL cache.
-      const expiry = typeof action === 'object' ? action : undefined;
-      const value = action === 'delete' || expiry?.ttlOnly ? null : snapshot.session;
-      if (await this.write(snapshot, value, until, expiry?.ttl)) return true;
+      if (await this.applyUpdate(snapshot, action, until)) return true;
     }
     throw new Error('Session update conflict');
   }
@@ -283,8 +282,7 @@ export class RedisCredentialStore {
           // A concurrent interactive sign-in may already be validating its code. Keep only that attempt.
           const { cookie, loginAttempt } = session;
           if (
-            !loginAttempt ||
-            loginAttempt.origin !== binding.origin ||
+            loginAttempt?.origin !== binding.origin ||
             typeof loginAttempt.state !== 'string' ||
             !loginAttempt.state ||
             !Number.isSafeInteger(loginAttempt.expiresAt) ||

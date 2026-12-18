@@ -47,14 +47,18 @@ async function acquire(request: Promise<AuthenticationResult>, cache?: TokenCach
     }
   }
   // A gateway response without OAuth fields can also yield an empty MSAL result.
+  throw new TemporaryFailure(retryDelayMs(cache));
+}
+
+function retryDelayMs(cache?: TokenCache): number {
   // This fresh MSAL instance has only one exchange. Keep just the SDK's remaining throttle delay.
   for (const entry of Object.values(cache?.getKVStore() ?? {})) {
     if (entry && typeof entry === 'object' && 'throttleTime' in entry && typeof entry.throttleTime === 'number') {
       const delay = entry.throttleTime - Date.now();
-      if (delay > 0) throw new TemporaryFailure(delay);
+      if (delay > 0) return delay;
     }
   }
-  throw new TemporaryFailure(1000);
+  return 1000;
 }
 
 export async function acquireLoginCredentials(
@@ -145,6 +149,39 @@ async function renew(
   return outcome.kind === 'renewed' ? ready(outcome.credentials, deps) : { kind: outcome.kind };
 }
 
+function checkLogin(login: RenewableLogin | undefined, binding: Binding): asserts login is RenewableLogin {
+  if (!matches(login, binding) || !validLogin(login)) throw new CredentialError('sign-in');
+}
+
+async function resolveLiveCredential(
+  binding: Binding,
+  deps: RenewalDependencies,
+  deadline: number,
+  observedVersion?: number,
+): Promise<Resolution> {
+  const owner = randomUUID();
+  let conflicts = 0;
+  while (performance.now() < deadline) {
+    const snapshot = await deps.store.read(binding.key, deadline);
+    const login = snapshot.session?.renewal;
+    checkLogin(login, binding);
+    observedVersion ??= login.version;
+    if ((login.retryAtMs ?? 0) > snapshot.now) return { kind: 'unavailable' };
+    const lock = login.renewalLock;
+    if (lock && lock.expiresAt > snapshot.now) {
+      if (lock.owner === owner) return renew(binding, deps, login, deadline);
+      await wait(Math.min(75, deadline - performance.now()));
+      continue;
+    }
+    // Share a short-lived winner only after checking for a subsequent attempt or backoff.
+    if (login.version > observedVersion || deps.now() < login.credentials.renewAtMs)
+      return ready(login.credentials, deps);
+    if (!(await deps.store.claim(binding, snapshot, owner)) && ++conflicts >= 3) break;
+    // Recheck the live login and lease after claiming, before contacting MSAL.
+  }
+  return { kind: 'unavailable' };
+}
+
 export async function resolveCredential(
   binding: Binding,
   deps: RenewalDependencies,
@@ -156,8 +193,8 @@ export async function resolveCredential(
     if (!binding.key) return { kind: 'sign-in' };
     // Only a read from this exact session can skip Redis. Copies without provenance use live state.
     let observedVersion: number | undefined;
-    if (initial && initial[loadedSessionKey] === binding.key) {
-      if (!matches(initial, binding) || !validLogin(initial)) return { kind: 'sign-in' };
+    if (initial?.[loadedSessionKey] === binding.key) {
+      checkLogin(initial, binding);
       // A write must read Redis, but still remembers the version seen before its body arrived.
       if (
         !requireLiveRead &&
@@ -168,26 +205,7 @@ export async function resolveCredential(
         return ready(initial.credentials, deps);
       observedVersion = initial.version;
     }
-    const owner = randomUUID();
-    let conflicts = 0;
-    while (performance.now() < deadline) {
-      const snapshot = await deps.store.read(binding.key, deadline);
-      const login = snapshot.session?.renewal;
-      if (!matches(login, binding) || !validLogin(login)) return { kind: 'sign-in' };
-      observedVersion ??= login.version;
-      if ((login.retryAtMs ?? 0) > snapshot.now) return { kind: 'unavailable' };
-      const lock = login.renewalLock;
-      if (lock && lock.expiresAt > snapshot.now) {
-        if (lock.owner === owner) return await renew(binding, deps, login, deadline);
-        await wait(Math.min(75, deadline - performance.now()));
-        continue;
-      }
-      // Share a short-lived winner only after checking for a subsequent attempt or backoff.
-      if (login.version > observedVersion || deps.now() < login.credentials.renewAtMs)
-        return ready(login.credentials, deps);
-      if (!(await deps.store.claim(binding, snapshot, owner)) && ++conflicts >= 3) break;
-      // Recheck the live login and lease after claiming, before contacting MSAL.
-    }
+    return await resolveLiveCredential(binding, deps, deadline, observedVersion);
   } catch (error) {
     if (error instanceof CredentialError) return { kind: error.kind };
   }

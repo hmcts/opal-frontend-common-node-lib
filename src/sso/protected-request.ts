@@ -40,7 +40,7 @@ export function dispatchBlockReason(
   res: Response,
   credential: Credential,
 ): Failure | 'disconnected' | undefined {
-  if (req.aborted || res.destroyed || res.writableEnded || req.socket.destroyed) return 'disconnected';
+  if (req.readableAborted || res.destroyed || res.writableEnded || req.socket.destroyed) return 'disconnected';
   if (credential.expiresAtMs !== undefined) {
     return hasLifetime(credential.expiresAtMs, Date.now()) ? undefined : 'unavailable';
   }
@@ -57,6 +57,40 @@ export function proxyCredential(req: IncomingMessage): Credential | undefined {
   return resolved.get(req);
 }
 
+function rejectMissingLogin(req: Request, res: Response, authentication: boolean): undefined {
+  if (sessionSettings(req.app)) return sessionFailure(req, res, 'sign-in', authentication);
+  if (authentication) res.status(401).send(false);
+  else res.sendStatus(401);
+  return;
+}
+
+async function accessOnlyCredential(
+  req: Request,
+  res: Response,
+  authentication: boolean,
+  requireLiveRead: boolean,
+): Promise<Credential | undefined> {
+  const bearer = req.session?.securityToken?.access_token;
+  if (!bearer || Jwt.isJwtExpired(bearer)) return rejectMissingLogin(req, res, authentication);
+
+  const settings = sessionSettings(req.app);
+  if (settings && req.get(LOGIN_HEADER) !== undefined) return sessionFailure(req, res, 'changed', authentication);
+  if (settings && (isWrite(req) || requireLiveRead)) {
+    // An access-only session can also disappear while the proxy reads the body.
+    try {
+      const live = await settings.store.get(req.sessionID);
+      if (!live) return sessionFailure(req, res, 'sign-in', authentication);
+      if (live.renewal || live.securityToken?.access_token !== bearer)
+        return sessionFailure(req, res, 'changed', authentication);
+    } catch {
+      return sessionFailure(req, res, 'unavailable', authentication);
+    }
+  }
+  const legacy = { bearer };
+  resolved.set(req, legacy);
+  return legacy;
+}
+
 export async function requestCredential(
   req: Request,
   res: Response,
@@ -64,32 +98,10 @@ export async function requestCredential(
 ): Promise<Credential | undefined> {
   const cached = resolved.get(req);
   if (cached && !requireLiveRead) return cached;
-  const settings = sessionSettings(req.app);
   const login = req.session?.renewal;
-  if (!login) {
-    const bearer = req.session?.securityToken?.access_token;
-    if (!bearer || Jwt.isJwtExpired(bearer)) {
-      if (settings) sessionFailure(req, res, 'sign-in', authentication);
-      else if (authentication) res.status(401).send(false);
-      else res.sendStatus(401);
-      return;
-    }
-    if (settings && req.get(LOGIN_HEADER) !== undefined) return sessionFailure(req, res, 'changed', authentication);
-    if (settings && (isWrite(req) || requireLiveRead)) {
-      // An access-only session can also disappear while the proxy reads the body.
-      try {
-        const live = await settings.store.get(req.sessionID);
-        if (!live) return sessionFailure(req, res, 'sign-in', authentication);
-        if (live.renewal || live.securityToken?.access_token !== bearer)
-          return sessionFailure(req, res, 'changed', authentication);
-      } catch {
-        return sessionFailure(req, res, 'unavailable', authentication);
-      }
-    }
-    const legacy = { bearer };
-    resolved.set(req, legacy);
-    return legacy;
-  }
+  if (!login) return accessOnlyCredential(req, res, authentication, requireLiveRead);
+
+  const settings = sessionSettings(req.app);
   if (!settings || !req.sessionID) return sessionFailure(req, res, 'unavailable', authentication);
   const supplied = req.get(LOGIN_HEADER);
   const write = isWrite(req);

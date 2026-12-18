@@ -45,7 +45,7 @@ async function loginSource(req: Request, store: RenewalSessionStore, state: stri
 }
 
 function disconnected(res: Response): boolean {
-  return res.destroyed || res.writableEnded || res.req.aborted || res.req.socket.destroyed;
+  return res.destroyed || res.writableEnded || res.req.readableAborted || res.req.socket.destroyed;
 }
 
 // Reserve before spending the code. Check the very same live attempt again at publication.
@@ -88,15 +88,13 @@ export default async function ssoLoginCallbackHandler({
     if (!settings || !req.csrfToken || typeof state !== 'string' || !state) throw new Error('Missing login response');
     const { store, origin, loginCallback, config } = settings;
     const source = await loginSource(req, store, state);
-    const attempt = source?.attempt;
     if (
-      !source ||
-      !attempt ||
-      attempt.state !== state ||
-      attempt.origin !== origin ||
-      !Number.isSafeInteger(attempt.expiresAt)
+      source?.attempt?.state !== state ||
+      source.attempt.origin !== origin ||
+      !Number.isSafeInteger(source.attempt.expiresAt)
     )
       throw new Error('Invalid login attempt');
+    const { attempt } = source;
     await changeAttempt(store, source.id, attempt, 'claim', res);
     if (error !== undefined || typeof code !== 'string' || !code.trim()) throw new Error('Unsuccessful sign-in');
     const credentials = await acquireLoginCredentials(code, frontendHostname + loginCallback, config);

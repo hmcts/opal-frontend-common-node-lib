@@ -7,7 +7,7 @@ import { createClient } from 'redis';
 import FileStoreFactory from 'session-file-store';
 import { REDIS_CLIENT_APP_LOCAL_KEY } from '../../constants/redis-client-app-local-key.js';
 import { sessionFailure } from '../../sso/protected-request.js';
-import { sessionLoads } from '../../sso/renewable-session.js';
+import { recordSessionLoad, sessionLoad } from '../../sso/renewable-session.js';
 import { RenewalSessionStore } from './renewal-session-store.js';
 
 const FileStore = FileStoreFactory(session);
@@ -19,7 +19,7 @@ function protectSessionCookie(res: Response, name: string): void {
   const id = res.req.sessionID;
   const setHeader = res.setHeader.bind(res);
   res.setHeader = (header, value) => {
-    if (header.toLowerCase() === 'set-cookie' && res.req.sessionID === id && !sessionLoads.get(res.req)?.publishSid) {
+    if (header.toLowerCase() === 'set-cookie' && res.req.sessionID === id && !sessionLoad(res.req)?.publishSid) {
       const cookies = (Array.isArray(value) ? value : [value]).filter(
         (cookie) => !String(cookie).startsWith(name + '='),
       );
@@ -97,7 +97,7 @@ export default class SessionStorage {
     const store = this.getStore(app, sessionStorage.redisEnabled, sessionStorage.redisConnectionString, cookieName);
     app.use((req: Request, res, next) => {
       if (store instanceof RenewalSessionStore && store.origin) {
-        sessionLoads.set(req, { started: performance.now(), reparse: req.cookies ? parse : undefined });
+        recordSessionLoad(req, parse);
       }
       parse(req, res, next);
     });
@@ -119,7 +119,7 @@ export default class SessionStorage {
         rolling: !(store instanceof RenewalSessionStore && store.origin),
         store,
       });
-      const load = sessionLoads.get(req);
+      const load = sessionLoad(req);
       const presented =
         load && (Object.hasOwn(req.cookies, cookieName) || Object.hasOwn(req.signedCookies ?? {}, cookieName));
       // Record cookie presence before removing a host parser's result. Express verifies the raw SID itself.
