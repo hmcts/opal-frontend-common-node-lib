@@ -20,7 +20,7 @@ The format is based on Keep a Changelog and this project follows semantic versio
 - Store the serialised MSAL cache in the Express session and renew before dispatch. Bind interactive sign-in to
   single-use state, rotate the session and CSRF cookies together, and revoke locally before Entra logout.
   Strict, Lax and omitted SameSite policies use a signed cookie per login attempt on HTTPS. SameSite=None uses the existing session cookie.
-  Same-origin authentication can issue a session-specific recovery cookie if the configured CSRF cookie is missing or stale.
+  The login callback and successful authentication checks issue the same configured CSRF cookie.
   Check the live login and account for Redis reply time before each User Service request, including retries
   and account changes. Stop disconnected callbacks before replacing an active session. Protect fresh sign-ins
   from delayed anonymous responses after logout and allow interactive recovery from an unreadable MSAL cache.

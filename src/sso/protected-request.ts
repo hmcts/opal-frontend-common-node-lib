@@ -69,10 +69,10 @@ function stubCredential(req: Request, res: Response): Credential | undefined {
 export async function requestCredential(
   req: Request,
   res: Response,
-  { authentication = false, requireLiveRead = false }: { authentication?: boolean; requireLiveRead?: boolean } = {},
+  { authentication = false }: { authentication?: boolean } = {},
 ): Promise<Credential | undefined> {
   const cached = resolved.get(req);
-  if (cached && !requireLiveRead) return cached;
+  if (cached) return cached;
   const login = req.session?.renewal;
   const settings = sessionSettings(req.app);
   if (!login) {
@@ -85,15 +85,10 @@ export async function requestCredential(
   if ((write || supplied !== undefined) && supplied !== login.loginContext) {
     return sessionFailure(req, res, 'changed', authentication);
   }
-  // Writes and CSRF recovery require a live login even with a warm bearer.
+  // Writes require a live login even with a warm bearer.
   const { store, config, origin } = settings;
   const binding = { key: store.prefix + req.sessionID, origin, loginContext: login.loginContext };
-  const result = await resolveCredential(
-    binding,
-    { ...config, store: store.credentials },
-    login,
-    write || requireLiveRead,
-  );
+  const result = await resolveCredential(binding, { ...config, store: store.credentials }, login, write);
   if (result.kind !== 'ready') {
     return sessionFailure(req, res, result.kind === 'identity-changed' ? 'changed' : result.kind, authentication);
   }

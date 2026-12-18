@@ -16,9 +16,12 @@ test('the first Save uses the rotated SID and CSRF without a page reload, includ
   const auth = await request(authPath, { headers: { cookie: fresh } });
   const context = auth.headers.get('x-opal-login');
   assert.ok(context);
-  noCookies(auth);
+  assert.deepEqual(
+    auth.headers.getSetCookie().map((field) => field.split('=')[0]),
+    ['csrf'],
+  );
   const body = Buffer.from('{"value":"preserve these edits"}');
-  const headers = { cookie: fresh, 'x-opal-login': context };
+  const headers = { cookie: mergeCookies(fresh, cookiesFrom(auth)), 'x-opal-login': context };
   t.mock.timers.tick(2 * 60 * 60 * 1000);
   const stale = cookie.split('; ').find((part) => part.startsWith('csrf='));
   const wrong = fresh.replace(/csrf=[^;]+/, stale);
@@ -51,7 +54,7 @@ test('a delayed protected response cannot roll cookies over a later login', asyn
 
 test('protected reads, expiry, anonymous requests and failed writes do not issue cookies', async (t) => {
   const { request } = await server(t);
-  for (const path of [authPath, statePath, '/expiry', '/direct', '/fines/data']) {
+  for (const path of [statePath, '/expiry', '/direct', '/fines/data']) {
     noCookies(await request(path));
   }
   noCookies(await request('/health', { headers: { cookie: '' } }));
@@ -464,36 +467,6 @@ function pauseRedisReply(t, redis, key, match) {
   };
 }
 
-for (const recoverAgain of [false, true]) {
-  test(
-    'delayed CSRF recovery cannot break the first Save after another login, recovered=' + recoverAgain,
-    async (t) => {
-      const { request, beginLogin, finishLogin, save, redis, key, sid, calls } = await server(t, {
-        sameSite: 'none',
-      });
-      const auth = (cookie) => request(authPath, { headers: { cookie, 'sec-fetch-site': 'same-origin' } });
-      const hold = pauseRedisReply(t, redis, key, (args) => !args?.length);
-      const pending = auth(sid);
-      await hold.wait(pending);
-      const finish = await finishLogin(await beginLogin());
-      assert.equal(finish.status, 302);
-      const fresh = cookiesFrom(finish);
-      const newSid = fresh.split('; ').find((part) => part.startsWith('sid='));
-      const current = await auth(recoverAgain ? newSid : fresh);
-      assert.equal(current.status, 200);
-      hold.release();
-      const older = await pending;
-      const cookie = mergeCookies(recoverAgain ? newSid : fresh, cookiesFrom(current), cookiesFrom(older));
-      const headers = { cookie, 'x-opal-login': current.headers.get('x-opal-login') };
-      assert.equal((await save(Buffer.from('{}'), headers)).status, 200);
-      assert.equal(calls.filter((call) => call.method === 'PUT').length, 1);
-      // Recovery for a different session must never be accepted on its own.
-      const wrong = mergeCookies(newSid, cookiesFrom(older));
-      assert.equal((await save(Buffer.from('{}'), { ...headers, cookie: wrong })).status, 403);
-    },
-  );
-}
-
 for (const sameSite of ['strict', 'lax', false]) {
   test('a late start across logout cannot overwrite a newer callback, sameSite=' + sameSite, async (t) => {
     const { request, redis, key, readSession, calls } = await server(t, { sameSite });
@@ -569,45 +542,6 @@ test('an earlier parser keeps unrelated JSON cookies intact', async (t) => {
   assert.deepEqual(preferences, value);
 });
 
-test('same-origin authentication repairs a CSRF cookie left over from another SID', async (t) => {
-  const { cookie, request, beginLogin, finishLogin, save } = await server(t);
-  const fresh = cookiesFrom(await finishLogin(await beginLogin()));
-  const sid = fresh.split('; ').find((part) => part.startsWith('sid='));
-  const stale = cookie.split('; ').find((part) => part.startsWith('csrf='));
-  const headers = { cookie: sid + '; ' + stale, 'sec-fetch-site': 'same-origin' };
-  const body = Buffer.from('{}');
-  assert.equal((await save(body, headers)).status, 403);
-  const auth = await request(authPath, { headers });
-  assert.equal(auth.status, 200);
-  const recovered = cookiesFrom(auth);
-  assert.ok(recovered.startsWith('csrf-') && !recovered.includes('sid='));
-  headers.cookie = mergeCookies(headers.cookie, recovered);
-  noCookies(await request(authPath, { headers }));
-  assert.equal((await save(body, { ...headers, 'x-opal-login': auth.headers.get('x-opal-login') })).status, 200);
-});
-
-for (const change of ['logout', 'backoff']) {
-  test('CSRF recovery uses the live authentication result after ' + change, async (t) => {
-    const { request, redis, key, read, sid } = await server(t, {
-      beforeRoutes: async (req, _res, next) => {
-        if (req.path === authPath) {
-          if (change === 'logout') await redis.del(key);
-          else {
-            const session = await read();
-            session.renewal.retryAtMs = Number.MAX_SAFE_INTEGER;
-            await redis.set(key, JSON.stringify(session), { expiration: 'KEEPTTL' });
-          }
-        }
-        next();
-      },
-    });
-    const result = await request(authPath, { headers: { cookie: sid, 'sec-fetch-site': 'same-origin' } });
-    assert.equal(result.status, change === 'backoff' ? 503 : 401);
-    if (result.status === 401) assert.equal(await result.json(), false);
-    noCookies(result);
-  });
-}
-
 test('SSO issues session cookies for the new SID and CSRF even with a configured maxAge', async (t) => {
   const { beginLogin, finishLogin } = await server(t, { maxAge: twoHours });
   const finish = await finishLogin(await beginLogin(''));
@@ -617,18 +551,16 @@ test('SSO issues session cookies for the new SID and CSRF even with a configured
   }
 });
 
-test('same-origin authentication restores missing CSRF for a live SID', async (t) => {
+test('successful authentication issues the configured CSRF cookie for the next Save', async (t) => {
   const { request, save, sid, calls } = await server(t);
   const body = Buffer.from('{}');
-  const auth = (site) => request(authPath, { headers: { cookie: sid, 'sec-fetch-site': site } });
-  noCookies(await auth('cross-site'));
   assert.equal((await save(body, { cookie: sid })).status, 403);
-  const result = await auth('same-origin');
-  assert.equal(result.status, 200);
-  const csrf = cookiesFrom(result);
-  assert.ok(csrf.startsWith('csrf-') && !csrf.includes('sid='));
-  const cookie = sid + '; ' + csrf;
-  const res = await save(body, { cookie, 'x-opal-login': result.headers.get('x-opal-login') });
+
+  const auth = await request(authPath, { headers: { cookie: sid } });
+  assert.equal(auth.status, 200);
+  const csrf = cookiesFrom(auth);
+  assert.ok(csrf.startsWith('csrf=') && !csrf.includes(';'));
+  const res = await save(body, { cookie: sid + '; ' + csrf, 'x-opal-login': auth.headers.get('x-opal-login') });
   assert.equal(res.status, 200);
   noCookies(res);
   assert.equal(calls.length, 1);

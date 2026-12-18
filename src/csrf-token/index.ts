@@ -1,33 +1,22 @@
 import { doubleCsrf } from 'csrf-csrf';
 import type { Application, Request } from 'express';
-import { csrfRecovery, scopedCookieName, sessionSettings } from '../sso/renewable-session.js';
+import { sessionSettings } from '../sso/renewable-session.js';
 import { isWrite, sessionFailure } from '../sso/protected-request.js';
 
 export class CSRFToken {
   public enableFor(app: Application, secret: string, cookieName: string, sameSite: boolean, secure: boolean): void {
     const isCallback = (req: Request) =>
       req.method === 'POST' && req.path === (sessionSettings(req.app)?.loginCallback ?? '/sso/login-callback');
-    const forCookie = (name: string) =>
-      doubleCsrf({
-        getSecret: () => secret,
-        skipCsrfProtection: isCallback,
-        cookieName: name,
-        cookieOptions: { sameSite, secure, path: '/' },
-        getSessionIdentifier: (req) => req.session.id,
-        getCsrfTokenFromRequest: (req) => {
-          const value: unknown = req.cookies[name];
-          return typeof value === 'string' ? value.split('|')[0] : null;
-        },
-      });
-    const primary = forCookie(cookieName);
-    const recovered = (req: Request) => forCookie(scopedCookieName(cookieName, req.sessionID));
-
-    // A recovery response can arrive after a new login. Keep it separate from the callback cookie.
-    csrfRecovery.set(app, (req, res) => {
-      if (req.method !== 'GET' || req.get('sec-fetch-site') !== 'same-origin' || primary.validateRequest(req)) return;
-      const fallback = recovered(req);
-      if (fallback.validateRequest(req)) return;
-      return () => fallback.generateCsrfToken(req, res, { overwrite: true });
+    const { doubleCsrfProtection } = doubleCsrf({
+      getSecret: () => secret,
+      skipCsrfProtection: isCallback,
+      cookieName,
+      cookieOptions: { sameSite, secure, path: '/' },
+      getSessionIdentifier: (req) => req.session.id,
+      getCsrfTokenFromRequest: (req) => {
+        const value: unknown = req.cookies[cookieName];
+        return typeof value === 'string' ? value.split('|')[0] : null;
+      },
     });
 
     app.use((req, res, next) => {
@@ -35,9 +24,8 @@ export class CSRFToken {
       if (settings && isWrite(req) && !isCallback(req) && !req.session.renewal) {
         return sessionFailure(req, res, 'sign-in');
       }
-      primary.doubleCsrfProtection(req, res, (error) => {
+      doubleCsrfProtection(req, res, (error) => {
         if (settings && error) {
-          if (error === primary.invalidCsrfTokenError && recovered(req).validateRequest(req)) return next();
           res.sendStatus(403);
           return;
         }

@@ -129,8 +129,7 @@ function observeCookies(secret) {
   const events = [];
   const issued = [];
   const cleared = [];
-  const recovery = [];
-  const rolled = [];
+  const responseCookies = [];
   const sidPolicies = [];
   let initialSid;
   function observe(req, res, path) {
@@ -170,14 +169,14 @@ function observeCookies(secret) {
           const signed = raw.startsWith('s:') && cookieParser.signedCookie(raw, secret);
           issued.push({ path, valid, signed: !!signed && signed.startsWith('login.'), name: cookie.split('=')[0] });
         }
-        if (path === prefix + authPath && cookie.startsWith('csrf-')) {
-          recovery.push(['Secure', 'HttpOnly', 'SameSite=Strict', 'Path=/'].every((flag) => flags.includes(flag)));
-        } else if ([authPath, apiPath, '/signed-out'].some((route) => path === prefix + route)) rolled.push(path);
+        if ([authPath, apiPath, '/signed-out'].some((route) => path === prefix + route)) {
+          responseCookies.push([path, cookie.split('=')[0]]);
+        }
       }
     });
   }
 
-  function verify(t, sameSite, csrfSite, anonymous, recover) {
+  function verify(t, sameSite, csrfSite, anonymous) {
     t.diagnostic(JSON.stringify(events));
     assert.ok(initialSid);
     assert.deepEqual(sidPolicies, [sameSite, sameSite]);
@@ -203,16 +202,14 @@ function observeCookies(secret) {
       cleared,
       issued.map((item) => item.name),
     );
-    assert.deepEqual(recovery, recover ? [true] : []);
-    assert.deepEqual(rolled, []);
+    assert.deepEqual(responseCookies, [[prefix + authPath, 'csrf']]);
   }
   return { observe, verify };
 }
 
 // Cover both chart policies, Lax, Strict and an omitted SameSite attribute.
-for (const [sameSite, csrfSite, anonymous = false, recover = false] of [
+for (const [sameSite, csrfSite, anonymous = false] of [
   ['none', 'strict'],
-  ['none', 'strict', false, true],
   ['none', 'lax'],
   ['lax', 'strict'],
   ['strict', 'strict'],
@@ -221,7 +218,7 @@ for (const [sameSite, csrfSite, anonymous = false, recover = false] of [
 ]) {
   const entry = anonymous ? 'anonymous' : 'returning';
   test(
-    `Secure SID ${sameSite}, CSRF ${csrfSite}${recover ? ' recovery' : ''} with ${entry} external entry, second-instance callback, first Save and logout`,
+    `Secure SID ${sameSite}, CSRF ${csrfSite} with ${entry} external entry, second-instance callback, first Save and logout`,
     { timeout: 15000 },
     async (t) => {
       const { opal, external, visit } = await browser(t);
@@ -286,11 +283,7 @@ for (const [sameSite, csrfSite, anonymous = false, recover = false] of [
           return res.writeHead(302, { location: opal + '/signed-out' }).end();
         }
         if (pathname === prefix || pathname === prefix + '/') {
-          if (++landed === 1) {
-            // Simulate losing the primary cookie before the first authentication GET.
-            if (recover) res.setHeader('Set-Cookie', 'csrf=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict');
-            return html(home);
-          }
+          if (++landed === 1) return html(home);
           assert.ok(loggedOut, 'Unexpected reload');
           return html(`<script type="module">
             const response = await fetch('${prefix}${authPath}');
@@ -306,10 +299,9 @@ for (const [sameSite, csrfSite, anonymous = false, recover = false] of [
         // Strip only the public ingress prefix. Both instances use the same Redis store and signing secrets.
         req.url = req.url.slice(prefix.length);
         const path = pathname.slice(prefix.length);
-        // The recovery cookie is issued by the first instance and verified by the second.
-        (path === '/finish' || (recover && path === apiPath) ? second : first)(req, res);
+        (path === '/finish' ? second : first)(req, res);
       });
-      cookies.verify(t, sameSite, csrfSite, anonymous, recover);
+      cookies.verify(t, sameSite, csrfSite, anonymous);
       assert.equal(landed, 2);
       const { redisClient, loginKey } = first.locals;
       for (const key of keys) {

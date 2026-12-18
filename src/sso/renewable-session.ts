@@ -38,15 +38,10 @@ export const parseSsoCookies: RequestHandler = (req, res, next) => {
   parse(req, res, next);
 };
 
-export const csrfRecovery = new WeakMap<Application, (req: Request, res: Response) => (() => void) | undefined>();
-
-// Scope cookies across pods without exposing the session ID or login nonce in their names.
-export function scopedCookieName(name: string, value: string): string {
-  return name + '-' + createHash('sha256').update(value).digest('base64url').slice(0, 22);
-}
-
+// Bind the callback cookie to this attempt without exposing the login nonce in its name.
 export function loginCookieName(name: string, state: string): string {
-  return scopedCookieName('opal-login-' + name, state);
+  const digest = createHash('sha256').update(state).digest('base64url').slice(0, 22);
+  return 'opal-login-' + name + '-' + digest;
 }
 
 export type LoginAttempt = NonNullable<SessionData['loginAttempt']>;

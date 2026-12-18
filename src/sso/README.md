@@ -35,7 +35,7 @@ The pointer uses the existing session signing secret with a separate purpose. If
 
 Real SSO ignores `SessionStorageConfiguration.maxAge`. The session ID and CSRF cookies are browser-session cookies. The callback issues both before redirecting so the first protected Save can proceed without a reload. The signed callback cookie keeps its own ten-minute limit. Stub sessions retain their existing rolling cookie settings.
 
-If CSRF is missing or stale, a GET to the authentication endpoint with `Sec-Fetch-Site: same-origin` can issue a recovery cookie after checking the live login. Its name includes a digest of that session ID so a delayed recovery cannot overwrite the CSRF cookie of a newer login. The same CSRF library, secret, cookie attributes and session binding apply. A write needs a valid primary or recovery cookie for the current session. Preserve the browser’s Fetch Metadata headers at the proxy.
+A successful GET to the authentication endpoint reissues the configured CSRF cookie for the current session. Silent renewal during an API call leaves the cookie unchanged. A write with a missing or stale cookie returns 403 before renewal or dispatch. A delayed authentication response can replace a newer login’s CSRF cookie. The next successful authentication check issues a valid one.
 
 Only a successful sign-in start or callback can issue a session ID. A late response with an expired or superseded ID cannot overwrite a newer login. Unrelated cookies are unaffected. A Strict continuation sends no session cookie so the browser can present its original ID.
 
