@@ -58,10 +58,9 @@ export function proxyCredential(req: IncomingMessage): Credential | undefined {
 }
 
 function rejectMissingLogin(req: Request, res: Response, authentication: boolean): undefined {
-  if (sessionSettings(req.app)) return sessionFailure(req, res, 'sign-in', authentication);
-  if (authentication) res.status(401).send(false);
+  if (sessionSettings(req.app)) sessionFailure(req, res, 'sign-in', authentication);
+  else if (authentication) res.status(401).send(false);
   else res.sendStatus(401);
-  return;
 }
 
 async function accessOnlyCredential(
