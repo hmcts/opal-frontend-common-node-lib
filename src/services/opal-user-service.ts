@@ -32,6 +32,7 @@ export interface HandleCheckUserOptions {
   app: Application;
   redisService?: RedisService;
   userStateConfiguration: UserStateConfiguration;
+  isLoginCurrent?: () => Promise<boolean>;
 }
 
 const RETRYABLE_AXIOS_ERROR_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED']);
@@ -126,25 +127,29 @@ async function checkUserExists(
   accessToken: string,
   config: OpalUserServiceConfiguration,
   options?: HandleCheckUserOptions,
-): Promise<UserCheckResult> {
+): Promise<UserCheckResult | null> {
   const cachedUserResult = await getCachedUserCheckResult(accessToken, options);
-
+  const isCurrent = options?.isLoginCurrent;
   if (cachedUserResult) {
+    if (cachedUserResult.status === 200 && isCurrent && !(await isCurrent())) return null;
     return cachedUserResult;
   }
 
   try {
     logger.info('Checking user state with opal-user-service');
-    const response = await withBoundedRetry<AxiosResponse<UserStateCheckResponseData>>(
-      () =>
-        axios.get<UserStateCheckResponseData>(`${opalUserServiceTarget}${config.userStateUrl}`, {
+    const response = await withBoundedRetry(
+      async () => {
+        // Cache lookup and retry backoff can both outlast the initiating login.
+        if (isCurrent && !(await isCurrent())) return null;
+        return axios.get<UserStateCheckResponseData>(`${opalUserServiceTarget}${config.userStateUrl}`, {
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
             'X-New-Login': 'true',
           },
           timeout: config.timeoutInMilliseconds,
-        }),
+        });
+      },
       {
         maxAttempts: config.retryAttempts,
         delayMs: config.retryDelayInMilliseconds,
@@ -152,6 +157,7 @@ async function checkUserExists(
       },
     );
 
+    if (!response) return null;
     return {
       status: response.status,
       user_id: response.data?.user_id,
@@ -220,6 +226,7 @@ export async function getUserStateFromUserService(
   opalUserServiceTarget: string,
   accessToken: string,
   config: OpalUserServiceConfiguration,
+  canRetry?: () => boolean,
 ): Promise<UserStateLookupResult> {
   try {
     const response = await withBoundedRetry<AxiosResponse<unknown>>(
@@ -237,6 +244,7 @@ export async function getUserStateFromUserService(
         maxAttempts: config.retryAttempts,
         delayMs: config.retryDelayInMilliseconds,
         shouldRetry: (error) => isRetryableAxiosError(error),
+        canRetry,
       },
     );
 
@@ -313,6 +321,7 @@ export async function handleCheckUser(
   options?: HandleCheckUserOptions,
 ): Promise<boolean> {
   const userResult = await checkUserExists(opalUserServiceTarget, accessToken, config, options);
+  if (!userResult) return false;
 
   switch (userResult.status) {
     case 200:
@@ -321,6 +330,7 @@ export async function handleCheckUser(
 
     case 404: {
       logger.info('User not found, attempting to add user');
+      if (options?.isLoginCurrent && !(await options.isLoginCurrent())) return false;
       const addResult = await addUser(opalUserServiceTarget, accessToken, config);
       if (addResult) {
         logger.info('User successfully added');
@@ -343,6 +353,7 @@ export async function handleCheckUser(
         return false;
       }
 
+      if (options?.isLoginCurrent && !(await options.isLoginCurrent())) return false;
       const updateResult = await updateUser(
         opalUserServiceTarget,
         accessToken,

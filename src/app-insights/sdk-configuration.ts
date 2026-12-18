@@ -47,6 +47,8 @@ export function withSafeVendorConfiguration(configuration: VendorConfiguration, 
   const instrumentation = monitor.instrumentationOptions;
   const safeInstrumentation = { ...instrumentation };
   delete safeInstrumentation.http;
+  delete safeInstrumentation.redis;
+  delete safeInstrumentation.redis4;
   // The public settings supply the redaction hook. Keep JSON from replacing it or enabling native fatal handlers.
   if (!Reflect.set(exceptions, 'enableAutoCollectExceptions', false)) return false;
   try {

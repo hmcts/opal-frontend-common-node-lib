@@ -29,6 +29,19 @@ Ensure you have the following installed:
 
 The Application Insights integration test uses the `openssl` command to generate a temporary certificate for local telemetry ingestion.
 
+The SSO tests use a disposable Redis instance on loopback. Set `OPAL_TEST_REDIS_PORT` to its port. The tests write and delete temporary sessions, so use a dedicated instance. One way to run the suite locally is shown below.
+
+```sh
+redis_id=$(docker run --rm -d -p 127.0.0.1::6379 redis:8-alpine)
+export OPAL_TEST_REDIS_PORT=$(docker port "$redis_id" 6379/tcp | cut -d: -f2)
+corepack yarn test
+# Optional browser checks use a local Chrome binary, OpenSSL and the compiled library.
+CHROME_BIN="$(command -v google-chrome)" LOG_LEVEL=OFF node --test test/sso/browser-login.mjs
+docker stop "$redis_id"
+```
+
+The browser checks use disposable HTTPS origins, two server instances and a simulated identity provider. On macOS set `CHROME_BIN` to the executable inside the Chrome application bundle.
+
 ### Install Dependencies
 
 ```bash
@@ -192,6 +205,16 @@ const appInsights = new AppInsights(sdk);
 
 To reuse a previously started SDK, await `sdk.defaultClient.shutdown()` and call `sdk.dispose()` before passing the module to `AppInsights`.
 
+## Single sign-on
+
+Enable session storage and CSRF before mounting API proxies, then register `Routes`. With `ssoEnabled` set, provide Redis and a consistent public `frontendHostname`, including any public path prefix. Keep distinct origins and signing secrets for separate applications. Use HTTPS and the same session and CSRF secrets on every instance of an application. The existing stub flow continues to work when SSO is disabled.
+
+New interactive logins store MSAL's serialised cache in the server-side Express session. Redis readers can access credentials. Restrict access to session data, logs and backups. A protected request can renew an expired access token before dispatch without a browser reload. Renewal still depends on a live browser session, Redis and Entra policy. Preserve `Sec-Fetch-Site` so same-origin authentication can restore a missing or stale CSRF cookie. Verify the session store permits the single-key Lua script to read and limit the TTL with `PTTL` and `PEXPIREAT`.
+
+The SSO routes supply the optional `isLoginCurrent` check on `HandleCheckUserOptions`. This lets a pending sign-in stop before a new User Service request if logout, a newer sign-in or a disconnect intervenes. Existing callers can continue to omit it. HEAD requests to the SSO login and logout entry routes return 204.
+
+**Consumer migration.** Pin the first successful `X-Opal-Login` value for the current page and send it on protected requests. Renewable writes require this header. Their session expiry and warning threshold are both null. Existing access-only logins keep their previous countdown and need a fresh login on expiry. Deploy compatible servers and clients together and drain older instances before enabling the new flow. See the [SSO flow](src/sso/README.md) and [proxy response contract](src/proxy/opal-api-proxy/README.md).
+
 ## Strict option for Content Security Policy
 
 `new Helmet(developmentMode).enableFor(app, enabled, strict)` accepts an optional `strict` boolean that defaults to
@@ -220,7 +243,7 @@ The following commands are available in the `package.json`:
   Runs ESLint across the `src/` directory and checks formatting using Prettier.
 
 - `yarn test`
-  Builds the library and runs the proxy regression tests against the compiled `dist/` output.
+  Builds the library and runs the monitoring, Helmet, proxy and SSO suites against the compiled `dist/` output.
 
 - `yarn prettier`  
   Checks if files are formatted correctly.

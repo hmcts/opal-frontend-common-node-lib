@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
@@ -471,3 +471,33 @@ test('skips telemetry startup, crash persistence, and replay when the OpenTeleme
     false,
   );
 });
+
+test(
+  'Redis dependencies contain the command alone, even with vendor JSON',
+  { skip: !process.env.OPAL_TEST_REDIS_PORT },
+  async (t) => {
+    const fixture = await localTelemetry(t);
+    const marker = randomUUID();
+    const options = {
+      [inlineConfiguration]: JSON.stringify({
+        instrumentationOptions: { redis: { enabled: true }, redis4: { enabled: true } },
+        otlpTraceExporterConfig: { enabled: true, url: fixture.endpoint + '/v1/traces' },
+      }),
+    };
+    await fixture.run(
+      `
+    const {createClient} = await import('redis');
+    const client = createClient({ socket: {host: '127.0.0.1',port:Number(process.env.OPAL_TEST_REDIS_PORT),reconnectStrategy:false} });
+    await client.connect();
+    await client.eval('return 1',{keys:[process.env.MARKER],arguments:[process.env.MARKER]});
+    client.destroy();
+    await sdk.defaultClient.flush();
+    await sdk.defaultClient.shutdown();
+  `,
+      { ...options, MARKER: marker },
+    );
+    const dependencies = fixture.envelopes.filter((item) => item.data?.baseType === 'RemoteDependencyData');
+    assert.ok(dependencies.some((item) => item.data.baseData.name?.toUpperCase().includes('EVAL')));
+    assert.ok(!JSON.stringify([fixture.envelopes, fixture.traces]).includes(marker));
+  },
+);

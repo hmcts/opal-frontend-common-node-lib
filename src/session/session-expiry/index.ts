@@ -9,7 +9,7 @@ const sessionExpiry = (
   expiryTimeInMilliseconds: number,
   warningThresholdInMilliseconds: number,
 ) => {
-  const accessToken = req.session.securityToken?.access_token;
+  const accessToken = req.session.renewal ? undefined : req.session.securityToken?.access_token;
   if (accessToken) {
     const payload = Jwt.parseJwt(accessToken);
     const jwtExpiry = testMode

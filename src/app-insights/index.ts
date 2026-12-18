@@ -135,6 +135,8 @@ function configureAzureMonitoring(
 
   const http = monitor.instrumentationOptions?.http;
   const { resourceFromAttributes } = loadTelemetryModule<typeof Resources>('@opentelemetry/resources');
+  // Redis arguments can include an entire session. Only the command belongs in a dependency span.
+  const redisOptions = { dbStatementSerializer: (command: string) => command };
   setAzureMonitorOptions.call(configuration, {
     tracesPerSecond: 0,
     resource: cloudRoleName ? resourceFromAttributes({ 'service.name': cloudRoleName }) : undefined,
@@ -153,8 +155,8 @@ function configureAzureMonitoring(
       mongoDb: { enabled: true },
       mySql: { enabled: true },
       postgreSql: { enabled: true },
-      redis: { enabled: true },
-      redis4: { enabled: true },
+      redis: { ...redisOptions, enabled: monitor.instrumentationOptions?.redis?.enabled ?? true },
+      redis4: { ...redisOptions, enabled: monitor.instrumentationOptions?.redis4?.enabled ?? true },
     },
   });
   return true;

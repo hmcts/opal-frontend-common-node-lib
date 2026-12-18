@@ -5,6 +5,39 @@ It applies a timeout to the upstream connection, but it never retries a request.
 Only the consuming opal-frontend can decide whether replaying its original request is
 safe.
 
+## Session checks before dispatch
+
+Mount session and CSRF middleware before the proxy and call `Routes.enableFor`
+after mounting the proxy. The proxy looks up the SSO configuration at request
+time. With SSO enabled, Node detects a missing login before checking CSRF on
+writes. For a live login, CSRF and applicable body digest checks precede silent
+renewal. For JSON writes Node rechecks the live session after reading and
+validating the body. Multipart uploads keep streaming. When the first chunk
+is available, Node checks the live session and completes any renewal before
+forwarding the stream.
+Logging out can block a request that is still waiting for renewal. It cannot
+recall an upload already sent to the API. The proxy checks the bearer immediately
+before forwarding and sends each request at most once.
+
+For renewable sessions, successful authentication and user-state reads return
+the same `X-Opal-Login` for that login. Writes require a matching value. Reads
+must match if they supply one. Existing access-only sessions work until expiry.
+Stub mode requires neither MSAL nor a login header.
+
+The proxy ignores client `Authorization` and uses only server-held credentials.
+It strips `X-Opal-Login` and `X-Opal-Session` from requests to the API and
+responses from it. Only Node can set `X-Opal-Session` on a local `no-store`
+failure before dispatch.
+
+| Status | X-Opal-Session | Cause                                         |
+| ------ | -------------- | --------------------------------------------- |
+| 401    | `sign-in`      | Missing login or interactive sign-in required |
+| 401    | `changed`      | Login or identity mismatch                    |
+| 503    | `unavailable`  | Temporary session store or provider failure   |
+
+CSRF and digest errors carry no session marker. A downstream 401 also carries
+no marker and never triggers renewal or replay.
+
 ## Distributed tracing
 
 When the consuming Node server enables `AppInsights`, the SDK continues an
@@ -95,6 +128,5 @@ this.http.get('/api/accounts/123', {
 });
 ```
 
-Do not opt mutation requests, such as `POST`, `PUT`, `PATCH`, or `DELETE`, into
-automatic retries unless the consuming application has explicitly established
-that replaying them is safe.
+Keep automatic retries disabled for writes, including `POST`, `PUT`, `PATCH` and
+`DELETE`.
