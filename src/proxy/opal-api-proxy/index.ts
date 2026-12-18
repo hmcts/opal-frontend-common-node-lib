@@ -384,8 +384,8 @@ const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilli
     next();
   });
 
-  const handleProxyResponse = responseInterceptor(async (responseBuffer, proxyRes, req, res) =>
-    normaliseGatewayResponse(responseBuffer, proxyRes, req, res, opalApiTarget),
+  const handleProxyResponse = responseInterceptor((responseBuffer, proxyRes, req, res) =>
+    Promise.resolve(normaliseGatewayResponse(responseBuffer, proxyRes, req, res, opalApiTarget)),
   );
 
   const proxy = createProxyMiddleware({
