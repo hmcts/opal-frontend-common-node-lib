@@ -1,4 +1,4 @@
-import type { AccountInfo, AuthenticationResult, JsonCache } from '@azure/msal-node';
+import type { AccountInfo, AuthenticationResult, JsonCache, TokenCache } from '@azure/msal-node';
 import { Jwt } from '../utils/jwt.js';
 import type { SsoConfig } from './sso-configuration.js';
 
@@ -27,7 +27,42 @@ export function opalScope(clientId: string): string {
   return `api://${clientId}/${OPAL_PERMISSION}`;
 }
 
-export function checkTenant(tenantId: unknown, expected: string): void {
+// Check the serialised containers before bearer reuse. MSAL still owns the account and grant contents.
+function readableCache(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const record = (entry: unknown) => !!entry && typeof entry === 'object' && !Array.isArray(entry);
+  try {
+    const { Account, RefreshToken, IdToken = {}, AccessToken = {}, AppMetadata = {} }: JsonCache = JSON.parse(value);
+    for (const section of [Account, RefreshToken, IdToken, AccessToken, AppMetadata]) {
+      if (!record(section) || !Object.values(section).every((entry) => record(entry) && Object.keys(entry).length > 0))
+        return false;
+    }
+    if (!Object.keys(Account).length || !Object.keys(RefreshToken).length) return false;
+    // MSAL serialises each tenant profile as another JSON string inside the account.
+    return Object.values(Account).every(
+      ({ tenantProfiles }) =>
+        tenantProfiles === undefined ||
+        (Array.isArray(tenantProfiles) &&
+          tenantProfiles.every((profile) => typeof profile === 'string' && record(JSON.parse(profile)))),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function validStoredCredentials(credentials: Credentials | undefined): boolean {
+  if (!credentials) return false;
+  const { homeAccountId, tenantId, accessToken, expiresAtMs, renewAtMs, cache } = credentials;
+  return (
+    [homeAccountId, tenantId, accessToken].every((value) => typeof value === 'string' && value.trim().length > 0) &&
+    Number.isFinite(expiresAtMs) &&
+    Number.isFinite(renewAtMs) &&
+    renewAtMs <= expiresAtMs &&
+    readableCache(cache)
+  );
+}
+
+function checkTenant(tenantId: unknown, expected: string): void {
   if (typeof tenantId !== 'string' || !GUID.test(tenantId)) throw new CredentialError('sign-in');
   if (tenantId.toLowerCase() !== expected.toLowerCase()) throw new CredentialError('identity-changed');
 }
@@ -39,7 +74,23 @@ function normaliseHomeTenant(homeAccountId: string): string {
   return start && GUID.test(tenant) ? homeAccountId.slice(0, start) + tenant.toLowerCase() : homeAccountId;
 }
 
-export function checkCachedAccount(
+export async function restoreAccount(
+  cache: TokenCache,
+  previous: Credentials,
+  config: SsoConfig,
+): Promise<AccountInfo> {
+  let account;
+  try {
+    cache.deserialize(previous.cache);
+    account = await cache.getAccountByHomeId(previous.homeAccountId);
+  } catch {
+    throw new CredentialError('sign-in');
+  }
+  checkCachedAccount(account, previous.cache, config, previous);
+  return account;
+}
+
+function checkCachedAccount(
   account: AccountInfo | null,
   cache: string,
   config: SsoConfig,
@@ -78,7 +129,11 @@ function hasGrant(snapshot: string, account: AccountInfo, clientId: string): boo
   }
 }
 
-export function readOpalClaims(token: string, config: SsoConfig): { sub: string; exp: number } {
+export function readOpalClaims(
+  { accessToken: token, tenantId }: Pick<Credentials, 'accessToken' | 'tenantId'>,
+  config: SsoConfig,
+): { sub: string; exp: number } {
+  checkTenant(tenantId, config.tenantId);
   // Check the compact JWT shape here. The API verifies the signature.
   if (!/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) throw new CredentialError('sign-in');
 
@@ -110,14 +165,11 @@ export function readOpalClaims(token: string, config: SsoConfig): { sub: string;
   return { sub, exp };
 }
 
-export type LifetimePolicy = 'require-valid' | 'retain-grant';
-
 export function captureCredentials(
   result: AuthenticationResult,
   cache: string,
   config: SsoConfig,
   previous?: Credentials,
-  lifetime: LifetimePolicy = 'require-valid',
 ): Credentials {
   const { account, accessToken, expiresOn, refreshOn, scopes, tenantId } = result;
   const expectedScope = opalScope(config.clientId.toLowerCase());
@@ -127,9 +179,8 @@ export function captureCredentials(
   if (!account || !hasOpalScope) {
     throw new CredentialError('sign-in');
   }
-  checkTenant(tenantId, config.tenantId);
-  const { sub, exp } = readOpalClaims(accessToken, config);
-  if (previous && readOpalClaims(previous.accessToken, config).sub !== sub) {
+  const { sub, exp } = readOpalClaims(result, config);
+  if (previous && readOpalClaims(previous, config).sub !== sub) {
     throw new CredentialError('identity-changed');
   }
   checkCachedAccount(account, cache, config, previous);
@@ -138,8 +189,8 @@ export function captureCredentials(
   const expiresAtMs = Math.min(msalExpiry, exp * 1000);
   // MSAL rounds the request time to seconds, so a zero lifetime can appear up to 500 ms ahead.
   const usable = expiresAtMs > now && msalExpiry > Math.round(now / 1000) * 1000;
-  // The Redis owner checks lifetime again before publishing a validated rotation.
-  if (!usable && (!previous || lifetime === 'require-valid')) throw new CredentialError('sign-in');
+  // Renewal keeps the rotated grant. The Redis owner checks the bearer before publishing it.
+  if (!previous && !usable) throw new CredentialError('sign-in');
   return {
     homeAccountId: account.homeAccountId,
     tenantId,

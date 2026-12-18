@@ -24,7 +24,7 @@ export default async function ssoLogout(
   ssoLogoutCallback: string,
   userState: UserStateConfiguration,
 ): Promise<void> {
-  const token = req.session.renewal?.credentials.accessToken ?? req.session.securityToken?.access_token;
+  const token = req.session.renewal?.credentials.accessToken;
   const settings = sessionSettings(req.app);
   try {
     if (!settings) throw new Error('SSO unavailable');

@@ -1,7 +1,6 @@
-import type { JsonCache } from '@azure/msal-node';
 import type { SessionData } from 'express-session';
 import type { RedisClientType } from 'redis';
-import type { Credentials } from '../msal-cache.js';
+import { validStoredCredentials, type Credentials } from '../msal-cache.js';
 
 export interface Binding {
   key: string;
@@ -25,6 +24,8 @@ export type Completion =
   | { kind: 'unavailable'; retryMs: number }
   | { kind: 'sign-in' | 'identity-changed' };
 
+type LoginSession = Pick<SessionData, 'cookie' | 'renewal' | 'loginAttempt'>;
+
 interface PendingLogin {
   cookie: SessionData['cookie'];
   loginAttempt: NonNullable<SessionData['loginAttempt']>;
@@ -41,29 +42,6 @@ interface Snapshot {
   redisDeadline: number;
 }
 
-// Check the serialised containers before bearer reuse. MSAL still owns the account and grant contents.
-function readableCache(value: unknown): boolean {
-  if (typeof value !== 'string') return false;
-  const record = (entry: unknown) => !!entry && typeof entry === 'object' && !Array.isArray(entry);
-  try {
-    const { Account, RefreshToken, IdToken = {}, AccessToken = {}, AppMetadata = {} }: JsonCache = JSON.parse(value);
-    for (const section of [Account, RefreshToken, IdToken, AccessToken, AppMetadata]) {
-      if (!record(section) || !Object.values(section).every((entry) => record(entry) && Object.keys(entry).length > 0))
-        return false;
-    }
-    if (!Object.keys(Account).length || !Object.keys(RefreshToken).length) return false;
-    // MSAL serialises each tenant profile as another JSON string inside the account.
-    return Object.values(Account).every(
-      ({ tenantProfiles }) =>
-        tenantProfiles === undefined ||
-        (Array.isArray(tenantProfiles) &&
-          tenantProfiles.every((profile) => typeof profile === 'string' && record(JSON.parse(profile)))),
-    );
-  } catch {
-    return false;
-  }
-}
-
 // Redis holds JSON from other processes. Check the coordination metadata before making a claim.
 export function validLogin(login: RenewableLogin): boolean {
   const { credentials, version, renewalLock: lock, retryAtMs } = login;
@@ -72,14 +50,7 @@ export function validLogin(login: RenewableLogin): boolean {
     text(login.loginContext) &&
     Number.isSafeInteger(version) &&
     version > 0 &&
-    !!credentials &&
-    readableCache(credentials.cache) &&
-    text(credentials.homeAccountId) &&
-    text(credentials.tenantId) &&
-    text(credentials.accessToken) &&
-    Number.isFinite(credentials.expiresAtMs) &&
-    Number.isFinite(credentials.renewAtMs) &&
-    credentials.renewAtMs <= credentials.expiresAtMs &&
+    validStoredCredentials(credentials) &&
     (retryAtMs === undefined || Number.isSafeInteger(retryAtMs)) &&
     (lock === undefined || (!!lock && text(lock.owner) && Number.isSafeInteger(lock.expiresAt)))
   );
@@ -161,7 +132,7 @@ export class RedisCredentialStore {
 
   private async write(
     snapshot: Snapshot,
-    value: SessionData | PendingLogin | typeof retired | null,
+    value: LoginSession | typeof retired | null,
     until = Infinity,
     ttl?: number,
     retainUntil?: number,
@@ -208,21 +179,11 @@ export class RedisCredentialStore {
     return this.write(snapshot, retired, undefined, retirementSeconds);
   }
 
-  async insert(
-    key: string,
-    value: SessionData | ((now: number) => SessionData),
-    ttl: number,
-    deadline = storeDeadline(),
-    onUnconfirmedWrite?: () => void,
-  ): Promise<void> {
-    const snapshot = await this.read(key, deadline);
+  async insert(key: string, value: LoginSession | ((now: number) => PendingLogin), ttl: number): Promise<void> {
+    const snapshot = await this.read(key);
     if (snapshot.raw || ttl <= 0) throw new Error('Login not created');
     const session = typeof value === 'function' ? value(snapshot.now) : value;
-    const inserted = await this.write(snapshot, session, undefined, ttl).catch((error: unknown) => {
-      onUnconfirmedWrite?.();
-      throw error;
-    });
-    if (!inserted) throw new Error('Login not created');
+    if (!(await this.write(snapshot, session, undefined, ttl))) throw new Error('Login not created');
   }
 
   async claim(binding: Binding, snapshot: Snapshot, owner: string): Promise<boolean> {
@@ -239,7 +200,7 @@ export class RedisCredentialStore {
     return this.write(snapshot, snapshot.session);
   }
 
-  // A concurrent, unrelated session change can require a new JSON comparison.
+  // A sign-in or renewal can change the record between the read and the conditional write.
   // The provider call stays outside this loop.
   async update(
     key: string,

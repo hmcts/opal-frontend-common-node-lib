@@ -14,6 +14,7 @@ import { Helmet } from '../../dist/helmet/index.js';
 import opalApiProxy from '../../dist/proxy/opal-api-proxy/index.js';
 import { Routes } from '../../dist/routes/index.js';
 import SessionStorage from '../../dist/session/session-storage/index.js';
+import { loginRedirect } from '../../dist/sso/renewable-session.js';
 import { identityProvider } from './fixtures.mjs';
 import { apiPath, authPath, digest, listen, options } from './server.mjs';
 
@@ -150,6 +151,7 @@ function observeCookies(secret) {
       for (const field of [res.getHeader('set-cookie') ?? []].flat()) {
         const [cookie, ...flags] = field.split('; ');
         if (cookie.startsWith('sid=')) {
+          assert.ok(!flags.some((flag) => /^(?:Max-Age|Expires)=/i.test(flag)));
           if (path === prefix + '/seed' || path === prefix + '/start') initialSid ??= cookie;
           const policy = flags.find((flag) => /^SameSite=/i.test(flag));
           sidPolicies.push(policy?.slice('SameSite='.length).toLowerCase() ?? false);
@@ -241,7 +243,8 @@ for (const [sameSite, csrfSite, anonymous = false, recover = false] of [
         session: {
           prefix: 'sid',
           secret: randomUUID(),
-          maxAge: null,
+          // A legacy maxAge setting must not make real SSO cookies persistent.
+          maxAge: 60_000,
           sameSite,
           secure: true,
           redisEnabled: true,
@@ -251,13 +254,12 @@ for (const [sameSite, csrfSite, anonymous = false, recover = false] of [
       };
       const first = await instance(t, settings);
       const second = await instance(t, settings);
-      first.get('/seed', (req, res) => {
-        if (!anonymous) {
-          // Begin with a live browser session and an old SID-bound CSRF cookie.
-          req.session.visit = true;
-          req.csrfToken({ overwrite: true });
-        }
-        res.send(`<meta http-equiv="refresh" content="0;url=${external}/entry">`);
+      first.get('/seed', async (req, res) => {
+        if (anonymous) return res.send(`<meta http-equiv="refresh" content="0;url=${external}/entry">`);
+        // A returning visitor has a live SID and a CSRF cookie from an earlier sign-in.
+        const fresh = await req.sessionStore.beginLogin(req.sessionID, req.session, randomUUID());
+        req.csrfToken({ overwrite: true });
+        loginRedirect(res, external + '/entry', fresh);
       });
       let landed = 0;
       let loggedOut = false;

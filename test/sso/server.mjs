@@ -7,6 +7,7 @@ import { CSRFToken } from '../../dist/csrf-token/index.js';
 import opalApiProxy from '../../dist/proxy/opal-api-proxy/index.js';
 import { Routes } from '../../dist/routes/index.js';
 import SessionStorage from '../../dist/session/session-storage/index.js';
+import { loginRedirect } from '../../dist/sso/renewable-session.js';
 import { acquireLoginCredentials } from '../../dist/sso/resolve-credential.js';
 import { getUserState } from '../../dist/user-state/index.js';
 import { identityProvider } from './fixtures.mjs';
@@ -61,14 +62,12 @@ export function options(app, routesConfiguration, target, ssoEnabled = true) {
   };
 }
 
-// Mirror the consumers' registration order. Seed Redis after Express issues a real signed ID and CSRF cookie.
+// Use the same session store and cookie publication as the SSO callback.
 export async function server(
   t,
   {
     sso = true,
     redisEnabled = true,
-    legacy = false,
-    issuedAt,
     prefix = 'sid',
     maxAge = null,
     sameSite = true,
@@ -77,7 +76,6 @@ export async function server(
   } = {},
 ) {
   const provider = identityProvider(t);
-  if (issuedAt !== undefined) t.mock.timers.setTime(issuedAt);
   const frontendHostname = new URL(provider.redirectUri).origin;
   const config = { ...provider.config, frontendHostname, prefix: 'sid', internalServerErrorPath: '/error' };
   const credentials = sso
@@ -168,10 +166,12 @@ export async function server(
     next();
   });
   if (beforeRoutes) app.use(beforeRoutes);
-  app.get('/seed', (req, res) => {
-    req.session.securityToken = { access_token: credentials.accessToken };
-    if (sso && !res.hasHeader('set-cookie')) req.csrfToken({ overwrite: true });
-    res.sendStatus(204);
+  const loginContext = randomUUID();
+  app.get('/seed', async (req, res) => {
+    req.session.renewal = { origin: frontendHostname, loginContext, version: 1, credentials };
+    await store.createLogin(req.sessionID, req.session);
+    req.csrfToken({ overwrite: true });
+    loginRedirect(res, '/', true);
   });
   app.get('/health', (_req, res) => res.sendStatus(200));
   const routes = options(app, sso ? config : { prefix: 'sid' }, target, sso);
@@ -200,13 +200,6 @@ export async function server(
   };
   const key = 'sess:' + id;
   const read = async () => JSON.parse(await redis.get(key));
-  const loginContext = randomUUID();
-  if (sso && !legacy) {
-    const session = await read();
-    delete session.securityToken;
-    session.renewal = { origin: frontendHostname, loginContext, version: 1, credentials };
-    await redis.set(key, JSON.stringify(session), { expiration: { type: 'EX', value: 300 } });
-  }
   const request = (path, init = {}) =>
     localFetch(url + path, { redirect: 'manual', ...init, headers: { cookie, ...init.headers } });
   const beginLogin = async (initial = cookie) => {

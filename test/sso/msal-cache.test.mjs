@@ -102,24 +102,19 @@ test('MSAL expiry limits a longer JWT lifetime when there is no refresh hint', a
   assert.equal(first.renewAtMs, (now + 3300) * 1000);
 });
 
-for (const offset of [499, 500, 999]) {
-  test('zero MSAL lifetime is rejected at ' + offset + ' ms into the second', async (t) => {
+for (const [lifetime, offset] of [
+  [0, 499],
+  [0, 500],
+  [0, 999],
+  [undefined, 500],
+]) {
+  test(`login rejects expires_in=${lifetime} at ${offset} ms into the second`, async (t) => {
     const provider = identityProvider(t);
-    const first = await login(provider);
-    t.mock.timers.tick(twoHours + offset);
-    provider.expiresIn = 0;
+    t.mock.timers.tick(offset);
+    provider.expiresIn = lifetime;
     await assert.rejects(login(provider), failsWith('sign-in'));
-    await assert.rejects(renewCredentials(first, provider.config), failsWith('sign-in'));
   });
 }
-
-test('a missing MSAL lifetime cannot gain half a second through rounding', async (t) => {
-  const provider = identityProvider(t);
-  const first = await login(provider);
-  t.mock.timers.tick(twoHours + 500);
-  provider.expiresIn = undefined;
-  await assert.rejects(renewCredentials(first, provider.config), failsWith('sign-in'));
-});
 
 test('missing refresh grant cannot establish a renewable login', async (t) => {
   const provider = identityProvider(t);

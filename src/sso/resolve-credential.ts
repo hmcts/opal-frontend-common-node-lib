@@ -14,13 +14,11 @@ import {
 import createClient, { type SsoConfig } from './sso-configuration.js';
 import {
   captureCredentials,
-  checkCachedAccount,
-  checkTenant,
   CredentialError,
   type Credentials,
-  type LifetimePolicy,
   opalScope,
   readOpalClaims,
+  restoreAccount,
 } from './msal-cache.js';
 
 class TemporaryFailure extends CredentialError {
@@ -73,33 +71,21 @@ export async function acquireLoginCredentials(
   return captureCredentials(result, client.getTokenCache().serialize(), config);
 }
 
-export async function renewCredentials(
-  previous: Credentials,
-  config: SsoConfig,
-  lifetime: LifetimePolicy = 'require-valid',
-): Promise<Credentials> {
+export async function renewCredentials(previous: Credentials, config: SsoConfig): Promise<Credentials> {
   const { clientId, clientSecret, tenantId, microsoftUrl } = config;
-  checkTenant(previous.tenantId, tenantId);
   // The previous JWT may be expired, but it must still identify a valid OPAL subject before we spend its grant.
-  readOpalClaims(previous.accessToken, config);
+  readOpalClaims(previous, config);
   if (config.now() < previous.renewAtMs) return previous;
 
   const client = createClient(clientId, clientSecret, tenantId, microsoftUrl);
   const cache = client.getTokenCache();
-  let account;
-  try {
-    cache.deserialize(previous.cache);
-    account = await cache.getAccountByHomeId(previous.homeAccountId);
-  } catch {
-    throw new CredentialError('sign-in');
-  }
-  checkCachedAccount(account, previous.cache, config, previous);
+  const account = await restoreAccount(cache, previous, config);
   // At refreshOn an ordinary silent call can hide an interaction challenge behind the old bearer.
   const result = await acquire(
     client.acquireTokenSilent({ account, scopes: [opalScope(clientId)], forceRefresh: true }),
     cache,
   );
-  return captureCredentials(result, cache.serialize(), config, previous, lifetime);
+  return captureCredentials(result, cache.serialize(), config, previous);
 }
 
 interface RenewalDependencies extends SsoConfig {
@@ -115,8 +101,7 @@ export function hasLifetime(expiresAtMs: number, now: number): boolean {
 }
 
 function ready(credentials: Credentials, deps: SsoConfig): Resolution {
-  checkTenant(credentials.tenantId, deps.tenantId);
-  const { exp } = readOpalClaims(credentials.accessToken, deps);
+  const { exp } = readOpalClaims(credentials, deps);
   const expiresAtMs = Math.min(credentials.expiresAtMs, exp * 1000);
   if (!hasLifetime(expiresAtMs, deps.now())) return { kind: 'unavailable' };
   return { kind: 'ready', bearer: credentials.accessToken, expiresAtMs };
@@ -130,7 +115,7 @@ async function renew(
 ): Promise<Resolution> {
   let outcome: Completion;
   try {
-    const credentials = await bounded(renewCredentials(claimed.credentials, deps, 'retain-grant'), deadline);
+    const credentials = await bounded(renewCredentials(claimed.credentials, deps), deadline);
     // Keep the rotated grant but mark an unusable bearer expired for every pod, even one with a slower clock.
     if (!hasLifetime(credentials.expiresAtMs, deps.now())) {
       credentials.expiresAtMs = 0;

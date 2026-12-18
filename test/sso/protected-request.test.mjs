@@ -5,12 +5,11 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import express from 'express';
-import { Settings } from 'luxon';
 import SessionStorage from '../../dist/session/session-storage/index.js';
 import { Routes } from '../../dist/routes/index.js';
 import { withBoundedRetry } from '../../dist/services/opal-user-service-retry.js';
 import { holdRenewal, identityProvider } from './fixtures.mjs';
-import { apiPath, authPath, digest, options, server, statePath } from './server.mjs';
+import { apiPath, authPath, cookiesFrom, digest, options, server, statePath } from './server.mjs';
 
 const twoHours = 7_200_000;
 const bytes = Buffer.from('{ "example": "£" }\n');
@@ -409,21 +408,17 @@ test('an upstream rejection stays unmarked and is never replayed', async (t) => 
   assert.equal(provider.renewals, 1);
 });
 
-for (const [legacy, multipart] of [
-  [false, false],
-  [true, false],
-  [false, true],
-]) {
+for (const multipart of [false, true]) {
   const stage = multipart ? 'before the first multipart byte' : 'during JSON upload';
-  test('logout ' + stage + ' blocks a warm write with legacy=' + legacy, { timeout: 5000 }, async (t) => {
-    const { url, cookie, loginContext, redis, key, provider, calls, store } = await server(t, { legacy });
+  test('logout ' + stage + ' blocks a warm write', { timeout: 5000 }, async (t) => {
+    const { url, cookie, loginContext, redis, key, provider, calls, store } = await server(t);
     const loaded = nextSessionLoad(t, store);
     const body = multipart ? Buffer.from('--example--\r\n') : bytes;
     const req = http.request(url + apiPath, {
       method: 'PUT',
       headers: {
         cookie,
-        ...(!legacy && { [context]: loginContext }),
+        [context]: loginContext,
         'content-type': multipart ? 'multipart/form-data; boundary=example' : 'application/json',
         'content-digest': digest(body),
         'content-length': body.length,
@@ -444,19 +439,18 @@ for (const [legacy, multipart] of [
     assert.equal(calls.length, 0);
   });
 }
-for (const legacy of [true, false]) {
-  test('permissions miss cannot dispatch a bearer that expired during lookup, legacy=' + legacy, async (t) => {
-    const { redis, request, calls, provider, permissionsKey } = await server(t, { legacy });
-    const get = redis.get.bind(redis);
-    t.mock.method(redis, 'get', async (key) => {
-      if (key === permissionsKey) t.mock.timers.tick(twoHours);
-      return get(key);
-    });
-    await blocked(await request(statePath), legacy ? 'sign-in' : 'unavailable');
-    assert.equal(calls.length, 0);
-    assert.equal(provider.renewals, 0);
+
+test('permissions miss cannot dispatch a bearer that expired during lookup', async (t) => {
+  const { redis, request, calls, provider, permissionsKey } = await server(t);
+  const get = redis.get.bind(redis);
+  t.mock.method(redis, 'get', async (key) => {
+    if (key === permissionsKey) t.mock.timers.tick(twoHours);
+    return get(key);
   });
-}
+  await blocked(await request(statePath), 'unavailable');
+  assert.equal(calls.length, 0);
+  assert.equal(provider.renewals, 0);
+});
 
 test('permissions retry checks eligibility after the delay and keeps the original failure', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -487,16 +481,13 @@ test('permissions retry checks eligibility after the delay and keeps the origina
   assert.equal(attempts, 1);
 });
 
-for (const scenario of ['valid', 'renewable expiry', 'legacy expiry']) {
+for (const scenario of ['valid', 'renewable expiry']) {
   test('permissions retry after a connection reset with ' + scenario, async (t) => {
-    const legacy = scenario === 'legacy expiry';
-    const { request, provider, calls, upstream } = await server(t, { legacy });
-    if (!legacy) {
-      t.mock.timers.tick(twoHours);
-      provider.expiresIn = 2;
-    }
+    const { request, provider, calls, upstream } = await server(t);
+    t.mock.timers.tick(twoHours);
+    provider.expiresIn = 2;
     upstream.dropFirstLookup = () => {
-      if (scenario !== 'valid') t.mock.timers.tick(legacy ? twoHours : 2500);
+      if (scenario !== 'valid') t.mock.timers.tick(2500);
     };
     const res = await request(statePath);
     const retry = scenario === 'valid';
@@ -505,7 +496,7 @@ for (const scenario of ['valid', 'renewable expiry', 'legacy expiry']) {
     assert.equal(res.headers.get(marker), null);
     if (!retry) assert.equal(res.headers.get(context), null);
     assert.ok(calls.every((call) => call.url === '/state' && call.headers['x-new-login'] === 'false'));
-    assert.equal(provider.renewals, legacy ? 0 : 1);
+    assert.equal(provider.renewals, 1);
   });
 }
 
@@ -627,65 +618,30 @@ test('expiry, health and logout stay outside the renewal path', async (t) => {
   assert.equal(calls.length, 0);
 });
 
-test('an access-only SSO session works until expiry, then needs sign-in', async (t) => {
-  const { request, provider, calls, credentials } = await server(t, { legacy: true });
-  for (const path of [authPath, '/direct', statePath, apiPath]) {
-    const res = await request(path);
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get(context), null);
-  }
-  await blocked(await request(apiPath, { method: 'DELETE', headers: { [context]: randomUUID() } }), 'changed');
-  assert.equal((await request(apiPath, { method: 'DELETE' })).status, 200);
-  assert.ok(calls.every((c) => c.headers.authorization === 'Bearer ' + credentials.accessToken));
-  const expiry = await (await request('/expiry')).json();
-  assert.ok(expiry.expiry);
-  assert.equal(expiry.warningThresholdInMilliseconds, 60000);
-  t.mock.timers.tick(twoHours);
-  await blocked(await request(apiPath, { method: 'DELETE' }), 'sign-in');
+test('an access-only SSO session must sign in again even with a valid token', async (t) => {
+  const { request, provider, calls, redis, key, read, credentials, beginLogin, finishLogin, sid } = await server(t);
+  const { cookie } = await read();
+  const oldSession = { cookie, securityToken: { access_token: credentials.accessToken } };
+  await redis.set(key, JSON.stringify(oldSession), { expiration: { type: 'EX', value: 300 } });
+  const expires = await redis.pExpireTime(key);
+
   await blocked(await request(authPath), 'sign-in', true);
-  assert.equal(provider.renewals, 0);
-  assert.equal(calls.length, 3);
-});
-
-for (const valid of [true, false]) {
-  test('legacy writes across the UK repeated hour, valid=' + valid, async (t) => {
-    const previousZone = Settings.defaultZone;
-    t.after(() => {
-      Settings.defaultZone = previousZone;
-    });
-    Settings.defaultZone = 'Europe/London';
-    // 01:50 BST precedes 01:10 GMT on the same day.
-    const before = Date.parse('2026-10-25T00:50:00Z');
-    const after = Date.parse('2026-10-25T01:10:00Z');
-    const expiry = valid ? after : before;
-    const { request, calls, provider } = await server(t, { legacy: true, issuedAt: expiry - 3600000 });
-    t.mock.timers.setTime(valid ? before : after);
-    const res = await request(apiPath, { method: 'DELETE' });
-    if (valid) assert.equal(res.status, 200);
-    else await blocked(res, 'sign-in');
-    assert.equal(calls.length, valid ? 1 : 0);
-    assert.equal(provider.renewals, 0);
-  });
-}
-
-test('an unreadable legacy bearer cannot authenticate or reach the API', async (t) => {
-  const { request, redis, key, read, calls, provider } = await server(t, { legacy: true });
-  const session = await read();
-  session.securityToken.access_token = randomUUID();
-  await redis.set(key, JSON.stringify(session));
-  await blocked(await request(authPath), 'sign-in', true);
+  for (const path of ['/direct', statePath, apiPath]) await blocked(await request(path), 'sign-in');
   await blocked(await request(apiPath, { method: 'DELETE' }), 'sign-in');
-  assert.equal(provider.renewals, 0);
-  assert.equal(calls.length, 0);
-});
-
-test('a failed live recheck blocks an access-only write', async (t) => {
-  const { request, store, calls, provider } = await server(t, { legacy: true });
-  const get = store.get.bind(store);
-  t.mock.method(store, 'get', (id, done) => (done ? get(id, done) : Promise.reject(new Error('Unavailable'))));
-  await blocked(await request(apiPath, { method: 'DELETE' }), 'unavailable');
+  assert.deepEqual(await (await request('/expiry')).json(), { expiry: null, warningThresholdInMilliseconds: null });
+  assert.equal(await redis.pExpireTime(key), expires);
   assert.equal(calls.length, 0);
   assert.equal(provider.renewals, 0);
+
+  const attempt = await beginLogin();
+  assert.ok(!(await read()).securityToken);
+  const callback = await finishLogin(attempt);
+  assert.equal(callback.status, 302);
+  const fresh = cookiesFrom(callback);
+  assert.ok(!fresh.includes(sid));
+  const auth = await request(authPath, { headers: { cookie: fresh } });
+  assert.equal(auth.status, 200);
+  assert.ok(auth.headers.get(context));
 });
 
 for (const redisEnabled of [false, true]) {
@@ -749,16 +705,6 @@ test('SSO startup accepts a frontend URL with a port and path prefix', async (t)
   const frontendHostname = 'https://example.invalid:8443/app';
   new Routes().enableFor(options(app, { ...provider.config, frontendHostname }, 'http://localhost'));
   assert.equal(store.origin, 'https://example.invalid:8443');
-});
-
-test('expiry ignores any legacy countdown on a renewable session', async (t) => {
-  const { redis, key, read, request, credentials, provider } = await server(t);
-  const live = await read();
-  live.securityToken = { access_token: credentials.accessToken };
-  await redis.set(key, JSON.stringify(live));
-  const response = await request('/expiry');
-  assert.deepEqual(await response.json(), { expiry: null, warningThresholdInMilliseconds: null });
-  assert.equal(provider.renewals, 0);
 });
 
 test('auth denial returns false', async (t) => {

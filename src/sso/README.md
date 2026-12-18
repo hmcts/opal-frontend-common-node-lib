@@ -33,13 +33,15 @@ Browsers can apply Lax when SameSite is omitted. For that case, Lax and Strict, 
 
 The pointer uses the existing session signing secret with a separate purpose. If the host installed a cookie parser first, the sign-in, callback and logout routes parse the original cookies again with the session key. Host cookie keys may differ across replicas. It is host-only, Secure, HttpOnly and SameSite=None, expires after ten minutes and is restricted to the public callback pathname. A successful callback clears its own pointer. Abandoned pointers expire naturally.
 
-The callback issues the configured CSRF cookie for the new ID before redirecting, using the session cookie’s expiry for persistent logins. The first protected Save can proceed without a reload.
+Real SSO ignores `SessionStorageConfiguration.maxAge`. The session ID and CSRF cookies are browser-session cookies. The callback issues both before redirecting so the first protected Save can proceed without a reload. The signed callback cookie keeps its own ten-minute limit. Stub sessions retain their existing rolling cookie settings.
 
 If CSRF is missing or stale, a GET to the authentication endpoint with `Sec-Fetch-Site: same-origin` can issue a recovery cookie after checking the live login. Its name includes a digest of that session ID so a delayed recovery cannot overwrite the CSRF cookie of a newer login. The same CSRF library, secret, cookie attributes and session binding apply. A write needs a valid primary or recovery cookie for the current session. Preserve the browser’s Fetch Metadata headers at the proxy.
 
-A browser can present a SID whose session no longer exists. Express then creates an anonymous session. Ordinary requests can still save edits in Redis and return unrelated cookies, but cannot overwrite a later login with that anonymous SID or a previously loaded SID. The login redirect explicitly permits Express to send its new SID after the session has been saved. A Strict continuation sends no session cookie so the browser can present its original ID. Stub sessions retain rolling expiry.
+Only a successful sign-in start or callback can issue a session ID. A late response with an expired or superseded ID cannot overwrite a newer login. Unrelated cookies are unaffected. A Strict continuation sends no session cookie so the browser can present its original ID.
 
 ## Protected requests and logout
+
+The common Node library owns the SSO session. Store application data separately. Login records an attempt and creates a new authenticated session on success. Renewal updates credentials atomically. Ordinary Express saves and touches can only extend Redis inactivity expiry for the matching login. They cannot persist application fields, extend a pending-only attempt or recreate a deleted session. Logout revokes the session.
 
 The existing `sess:<sessionId>` JSON contains the serialised MSAL cache, bearer, account, expiry metadata and coordination fields. Keep refresh credentials inside the server-side cache. Cookie signing does not encrypt Redis. Restrict access to Redis and backups and keep credentials out of traces, browser state and logs. The separate `USER_STATE_<sub>` cache holds permissions.
 
@@ -49,4 +51,4 @@ If silent renewal requires sign-in while a new interactive attempt is in progres
 
 Logout requires confirmed deletion of the loaded session, including any pending login, before redirecting to Entra. If Express rejects an unreadable MSAL cache, the server uses the original signed session cookie to check Redis. It deletes the record only if the login is still invalid, the login and any pending attempt belong to this application and the stored record has not changed. An absent session is already signed out. If the record changed, belongs to another application or Redis cannot confirm revocation, logout returns 503 without redirecting so the user can retry.
 
-Ordinary Express destroy and regeneration wait for an outstanding initial save on that instance and still accept an already absent ID. If Redis loses an initial write reply, the caller receives an error. A queued save or sign-in can continue only when Redis still holds exactly the attempted session. A missing or changed record is left alone. Permission cleanup is best effort with a two-second budget. The logout return redirects to the configured frontend without clearing cookies or destroying a subsequent login.
+Permission cleanup is best effort with a two-second budget. The logout return redirects to the configured frontend without clearing cookies or destroying a subsequent login.

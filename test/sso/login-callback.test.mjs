@@ -506,27 +506,6 @@ test('a delayed login start cannot restore its snapshot over a newer attempt', a
   assert.equal((await finishLogin(second)).status, 302);
 });
 
-for (const legacy of [false, true]) {
-  test('a stale session save cannot restore a superseded or consumed attempt, legacy=' + legacy, async (t) => {
-    const { beginLogin, finishLogin, id, read, store } = await server(t, { legacy });
-    const before = await store.get(id);
-    const first = await beginLogin();
-    const loaded = await store.get(id);
-    const second = await beginLogin();
-    for (const stale of [before, loaded]) {
-      stale.extra = true;
-      await store.set(id, stale);
-      assert.ok((await read()).loginAttempt?.state === second.state);
-    }
-    rejected(await finishLogin(first));
-    assert.equal((await finishLogin(second)).status, 302);
-    await retired(read);
-    loaded.extra = false;
-    await store.set(id, loaded);
-    await retired(read);
-  });
-}
-
 for (const failure of ['rejected', 'stalled']) {
   test('no cookies or automatic resave when createLogin is ' + failure, { timeout: 5000 }, async (t) => {
     const { beginLogin, finishLogin, store, redis, read, loginContext } = await server(t);

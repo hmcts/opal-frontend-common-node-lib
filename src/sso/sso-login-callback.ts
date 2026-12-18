@@ -8,7 +8,6 @@ import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { handleCheckUser } from '../services/opal-user-service.js';
 import { bounded, storeDeadline } from './cache/redis-credential-store.js';
 import {
-  csrfOptions,
   currentAttempt,
   loginCookieName,
   loginRedirect,
@@ -133,8 +132,7 @@ export default async function ssoLoginCallbackHandler({
         .catch(() => undefined);
       throw error;
     }
-    req.session.touch();
-    req.csrfToken(csrfOptions(req));
+    req.csrfToken({ overwrite: true });
     if (needsLoginCookie(req)) {
       res.clearCookie(loginCookieName(store.cookieName, state), {
         path: new URL(frontendHostname + loginCallback).pathname,

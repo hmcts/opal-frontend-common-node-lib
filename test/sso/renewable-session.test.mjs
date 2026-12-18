@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import cookieParser from 'cookie-parser';
 import RedisService from '../../dist/services/redis-service.js';
-import { authPath, cookiesFrom, digest, server, statePath } from './server.mjs';
+import { authPath, cookiesFrom, server, statePath } from './server.mjs';
 import { holdRenewal } from './fixtures.mjs';
 
 const noCookies = (response) => assert.equal(response.headers.getSetCookie().length, 0);
@@ -66,24 +66,22 @@ test('protected reads, expiry, anonymous requests and failed writes do not issue
   }
 });
 
-for (const legacy of [false, true]) {
-  test('local logout retires just this session and permissions before Entra, legacy=' + legacy, async (t) => {
-    const { request, redis, read, permissionsKey, provider } = await server(t, { legacy });
-    await redis.set(permissionsKey, '{}', { EX: 120 });
-    const result = await request('/end');
-    assert.equal(result.status, 302);
-    const destination = new URL(result.headers.get('location'));
-    assert.ok(destination.pathname.endsWith('/oauth2/v2.0/logout'));
-    assert.equal(
-      destination.searchParams.get('post_logout_redirect_uri'),
-      new URL(provider.redirectUri).origin + '/signed-out',
-    );
-    noCookies(result);
-    assert.ok(!(await read()));
-    assert.equal(await redis.exists(permissionsKey), 0);
-    assert.equal((await request(authPath)).status, 401);
-  });
-}
+test('local logout retires just this session and permissions before Entra', async (t) => {
+  const { request, redis, read, permissionsKey, provider } = await server(t);
+  await redis.set(permissionsKey, '{}', { EX: 120 });
+  const result = await request('/end');
+  assert.equal(result.status, 302);
+  const destination = new URL(result.headers.get('location'));
+  assert.ok(destination.pathname.endsWith('/oauth2/v2.0/logout'));
+  assert.equal(
+    destination.searchParams.get('post_logout_redirect_uri'),
+    new URL(provider.redirectUri).origin + '/signed-out',
+  );
+  noCookies(result);
+  assert.ok(!(await read()));
+  assert.equal(await redis.exists(permissionsKey), 0);
+  assert.equal((await request(authPath)).status, 401);
+});
 
 for (const earlyParser of [false, true]) {
   test('logout revokes an unreadable MSAL cache and pending sign-in, early parser=' + earlyParser, async (t) => {
@@ -195,20 +193,6 @@ test('external Strict logout resumes same-site before revoking the real SID', as
   const resumed = await request('/end?continue', { headers: { 'sec-fetch-site': 'same-origin' } });
   assert.equal(resumed.status, 302);
   assert.ok(!(await read()));
-});
-
-test('ordinary legacy saves can update a fresh session more than once', async (t) => {
-  const { store, redis } = await server(t);
-  const id = crypto.randomUUID();
-  const data = { cookie: {}, page: 1 };
-  try {
-    await store.set(id, data);
-    data.page = 2;
-    await store.set(id, data);
-    assert.equal((await store.get(id)).page, 2);
-  } finally {
-    await redis.del('sess:' + id);
-  }
 });
 
 test('an existing cookie parser cannot prevent local logout', async (t) => {
@@ -486,7 +470,6 @@ for (const recoverAgain of [false, true]) {
     async (t) => {
       const { request, beginLogin, finishLogin, save, redis, key, sid, calls } = await server(t, {
         sameSite: 'none',
-        maxAge: twoHours,
       });
       const auth = (cookie) => request(authPath, { headers: { cookie, 'sec-fetch-site': 'same-origin' } });
       const hold = pauseRedisReply(t, redis, key, (args) => !args?.length);
@@ -509,39 +492,6 @@ for (const recoverAgain of [false, true]) {
       assert.equal((await save(Buffer.from('{}'), { ...headers, cookie: wrong })).status, 403);
     },
   );
-}
-
-function saveBeforeRoutes(req, _res, next) {
-  if (!['/start', '/end'].includes(req.path)) return next();
-  if (!req.get('x-empty')) req.session.seen = true;
-  req.session.save(next);
-}
-
-for (const path of ['/start', '/end']) {
-  test('saving an anonymous session before Strict external entry cannot replace the real SID on ' + path, async (t) => {
-    const { request, read } = await server(t, { sameSite: 'strict', beforeRoutes: saveBeforeRoutes });
-    const cross = await request(path, { headers: { cookie: '', 'sec-fetch-site': 'cross-site' } });
-    assert.equal(cross.status, 200);
-    noCookies(cross);
-    assert.ok((await cross.text()).includes('?continue'));
-    const resumed = await request(path + '?continue', { headers: { 'sec-fetch-site': 'same-origin' } });
-    assert.equal(resumed.status, 302);
-    if (path === '/start') assert.ok((await read()).loginAttempt);
-    else assert.equal((await request(authPath)).status, 401);
-  });
-}
-
-for (const empty of [true, false]) {
-  test('a pre-saved anonymous SameSite=None login issues its first SID, empty=' + empty, async (t) => {
-    const { request, finishLogin, readSession } = await server(t, { sameSite: 'none', beforeRoutes: saveBeforeRoutes });
-    const start = await request('/start', { headers: { cookie: '', ...(empty && { 'x-empty': 'true' }) } });
-    assert.equal(start.status, 302);
-    const cookie = cookiesFrom(start);
-    assert.ok(cookie.startsWith('sid='));
-    const state = new URL(start.headers.get('location')).searchParams.get('state');
-    assert.ok(state && (await readSession(cookie)).loginAttempt.state === state);
-    assert.equal((await finishLogin({ state, cookie })).status, 302);
-  });
 }
 
 for (const sameSite of ['strict', 'lax', false]) {
@@ -636,17 +586,15 @@ test('same-origin authentication repairs a CSRF cookie left over from another SI
   assert.equal((await save(body, { ...headers, 'x-opal-login': auth.headers.get('x-opal-login') })).status, 200);
 });
 
-for (const change of ['logout', 'backoff', 'replaced legacy token']) {
+for (const change of ['logout', 'backoff']) {
   test('CSRF recovery uses the live authentication result after ' + change, async (t) => {
     const { request, redis, key, read, sid } = await server(t, {
-      legacy: change === 'replaced legacy token',
       beforeRoutes: async (req, _res, next) => {
         if (req.path === authPath) {
-          const session = await read();
           if (change === 'logout') await redis.del(key);
           else {
-            if (change === 'backoff') session.renewal.retryAtMs = Number.MAX_SAFE_INTEGER;
-            else session.securityToken.access_token = crypto.randomUUID();
+            const session = await read();
+            session.renewal.retryAtMs = Number.MAX_SAFE_INTEGER;
             await redis.set(key, JSON.stringify(session), { expiration: 'KEEPTTL' });
           }
         }
@@ -660,87 +608,60 @@ for (const change of ['logout', 'backoff', 'replaced legacy token']) {
   });
 }
 
-test('the replacement CSRF cookie lasts as long as a persistent SID', async (t) => {
+test('SSO issues session cookies for the new SID and CSRF even with a configured maxAge', async (t) => {
   const { beginLogin, finishLogin } = await server(t, { maxAge: twoHours });
   const finish = await finishLogin(await beginLogin(''));
-  const expires = (name) => {
-    const cookie = finish.headers.getSetCookie().find((v) => v.startsWith(name + '='));
-    return Date.parse(/Expires=([^;]+)/i.exec(cookie)?.[1]);
-  };
-  assert.equal(expires('sid'), Date.now() + twoHours);
-  assert.equal(expires('csrf'), expires('sid'));
+  for (const name of ['sid', 'csrf']) {
+    const field = finish.headers.getSetCookie().find((value) => value.startsWith(name + '='));
+    assert.ok(field && !/; (?:Expires|Max-Age)=/i.test(field));
+  }
 });
 
-for (const legacy of [true, false]) {
-  test('same-origin authentication restores missing CSRF for a live SID, legacy=' + legacy, async (t) => {
-    const { request, save, sid, calls } = await server(t, { legacy, maxAge: twoHours });
-    const body = Buffer.from('{}');
-    const auth = (site) => request(authPath, { headers: { cookie: sid, 'sec-fetch-site': site } });
-    noCookies(await auth('cross-site'));
-    assert.equal((await save(body, { cookie: sid })).status, 403);
-    const result = await auth('same-origin');
-    assert.equal(result.status, 200);
-    const csrf = cookiesFrom(result);
-    assert.ok(csrf.startsWith('csrf-') && !csrf.includes('sid='));
-    const cookie = sid + '; ' + csrf;
-    const res = await request('/fines/save', {
-      method: 'PUT',
-      body,
-      headers: {
-        cookie,
-        'content-type': 'application/json',
-        'content-digest': digest(body),
-        ...(!legacy && { 'x-opal-login': result.headers.get('x-opal-login') }),
-      },
-    });
-    assert.equal(res.status, 200);
-    noCookies(res);
-    assert.equal(calls.length, 1);
-  });
-}
+test('same-origin authentication restores missing CSRF for a live SID', async (t) => {
+  const { request, save, sid, calls } = await server(t);
+  const body = Buffer.from('{}');
+  const auth = (site) => request(authPath, { headers: { cookie: sid, 'sec-fetch-site': site } });
+  noCookies(await auth('cross-site'));
+  assert.equal((await save(body, { cookie: sid })).status, 403);
+  const result = await auth('same-origin');
+  assert.equal(result.status, 200);
+  const csrf = cookiesFrom(result);
+  assert.ok(csrf.startsWith('csrf-') && !csrf.includes('sid='));
+  const cookie = sid + '; ' + csrf;
+  const res = await save(body, { cookie, 'x-opal-login': result.headers.get('x-opal-login') });
+  assert.equal(res.status, 200);
+  noCookies(res);
+  assert.equal(calls.length, 1);
+});
 
-for (const [maxAge, missingCsrf, afterLogout, path = authPath, earlyParser = false] of [
-  [twoHours, false, false],
-  [twoHours, true, false],
-  [null, false, false],
-  [null, false, true],
-  [twoHours, true, true, statePath, true],
-  [twoHours, false, true, '/expiry', cookieParser(crypto.randomUUID())],
-]) {
-  test(`a delayed session edit cannot replace newer cookies on ${path}, maxAge=${maxAge}, missing CSRF=${missingCsrf}, after logout=${afterLogout}`, async (t) => {
-    const started = Promise.withResolvers();
-    const release = Promise.withResolvers();
-    const { request, sid, cookie, beginLogin, finishLogin } = await server(t, {
-      maxAge,
-      sameSite: afterLogout ? 'none' : true,
-      earlyParser,
-      beforeRoutes: async (req, res, next) => {
-        if (req.get('x-wait')) {
-          if (maxAge === null) req.session.cookie.maxAge = twoHours;
-          req.session.page = 'previous';
-          res.cookie('ordinary', 'keep');
-          started.resolve();
-          await release.promise;
-        }
-        next();
-      },
-    });
-    if (afterLogout) assert.equal((await request('/end')).status, 302);
-    const delayed = request(path, {
-      headers: { cookie: missingCsrf ? sid : cookie, 'x-wait': 'true', 'sec-fetch-site': 'same-origin' },
-    });
-    await started.promise;
-    const winner = await finishLogin(await beginLogin());
-    release.resolve();
-    const late = await delayed;
-    assert.equal(winner.status, 302);
-    if (afterLogout) assert.equal(late.status, path === '/expiry' ? 200 : 401);
-    const merged = mergeCookies(cookiesFrom(winner), cookiesFrom(late));
-    assert.equal((await request(authPath, { headers: { cookie: merged } })).status, 200);
-    const names = late.headers.getSetCookie().map((v) => v.split('=')[0]);
-    assert.deepEqual(names, ['ordinary']);
+test('a late anonymous response cannot replace the new session after logout', async (t) => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { request, beginLogin, finishLogin } = await server(t, {
+    sameSite: 'none',
+    beforeRoutes: async (req, res, next) => {
+      if (req.get('x-wait')) {
+        req.session.page = 'previous';
+        res.cookie('ordinary', 'keep');
+        started.resolve();
+        await release.promise;
+      }
+      next();
+    },
   });
-}
+  assert.equal((await request('/end')).status, 302);
+  const delayed = request(authPath, { headers: { 'x-wait': 'true' } });
+  await started.promise;
+  const winner = await finishLogin(await beginLogin());
+  release.resolve();
+  const late = await delayed;
+  assert.equal(winner.status, 302);
+  assert.equal(late.status, 401);
+  assert.deepEqual(
+    late.headers.getSetCookie().map((v) => v.split('=')[0]),
+    ['ordinary'],
+  );
+});
 
 test('an earlier unsigned cookie parser still permits signed callback correlation', async (t) => {
   const { request } = await server(t, { earlyParser: true, sameSite: 'lax' });

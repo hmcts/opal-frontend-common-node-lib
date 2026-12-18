@@ -13,13 +13,11 @@ import { RenewalSessionStore } from './renewal-session-store.js';
 const FileStore = FileStoreFactory(session);
 const logger = Logger.getLogger('session-storage');
 
-// Express can reissue an edited session or set a new anonymous SID when
-// the one presented was deleted. Keep the save without replacing a later login.
+// A late response must never replace the SID from a newer login.
 function protectSessionCookie(res: Response, name: string): void {
-  const id = res.req.sessionID;
   const setHeader = res.setHeader.bind(res);
   res.setHeader = (header, value) => {
-    if (header.toLowerCase() === 'set-cookie' && res.req.sessionID === id && !sessionLoad(res.req)?.publishSid) {
+    if (header.toLowerCase() === 'set-cookie' && !sessionLoad(res.req)?.publishSid) {
       const cookies = (Array.isArray(value) ? value : [value]).filter(
         (cookie) => !String(cookie).startsWith(name + '='),
       );
@@ -104,6 +102,7 @@ export default class SessionStorage {
     // Routes select real SSO after this middleware is registered. Keep rolling cookies for stub sessions.
     let loadSession: ReturnType<typeof session>;
     app.use((req: Request, res, next) => {
+      const sso = store instanceof RenewalSessionStore && !!store.origin;
       loadSession ??= session({
         name: cookieName,
         resave: false,
@@ -111,26 +110,23 @@ export default class SessionStorage {
         secret: sessionStorage.secret,
         cookie: {
           httpOnly: true,
-          maxAge: sessionStorage.maxAge,
+          ...(!sso && sessionStorage.maxAge != null && { maxAge: sessionStorage.maxAge }),
           sameSite: sessionStorage.sameSite,
           secure: sessionStorage.secure,
           domain: sessionStorage.domain,
         },
-        rolling: !(store instanceof RenewalSessionStore && store.origin),
+        rolling: !sso,
         store,
       });
-      const load = sessionLoad(req);
-      const presented =
-        load && (Object.hasOwn(req.cookies, cookieName) || Object.hasOwn(req.signedCookies ?? {}, cookieName));
-      // Record cookie presence before removing a host parser's result. Express verifies the raw SID itself.
-      if (load?.reparse && req.signedCookies) Reflect.deleteProperty(req.signedCookies, cookieName);
+      if (sso) {
+        protectSessionCookie(res, cookieName);
+        // Express verifies the raw SID itself, even if a host parser used a different secret.
+        if (sessionLoad(req)?.reparse && req.signedCookies) Reflect.deleteProperty(req.signedCookies, cookieName);
+      }
       loadSession(req, res, (error) => {
         // Express skips ordinary handlers on a failed read and can omit req.session on disconnect.
-        if (store instanceof RenewalSessionStore && store.origin && !req.session && !res.headersSent) {
+        if (sso && !req.session && !res.headersSent) {
           return sessionFailure(req, res, 'unavailable');
-        }
-        if (presented || (store instanceof RenewalSessionStore && store.hasLoadedSession(req.session))) {
-          protectSessionCookie(res, cookieName);
         }
         next(error);
       });

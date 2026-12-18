@@ -21,7 +21,8 @@ before forwarding and sends each request at most once.
 
 For renewable sessions, successful authentication and user-state reads return
 the same `X-Opal-Login` for that login. Writes require a matching value. Reads
-must match if they supply one. Existing access-only sessions work until expiry.
+must match if they supply one. Access-only SSO sessions receive a 401 with
+`X-Opal-Session: sign-in` before dispatch.
 Stub mode requires neither MSAL nor a login header.
 
 The proxy ignores client `Authorization` and uses only server-held credentials.

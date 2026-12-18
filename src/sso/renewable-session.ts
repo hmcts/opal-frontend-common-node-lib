@@ -45,11 +45,6 @@ export function scopedCookieName(name: string, value: string): string {
   return name + '-' + createHash('sha256').update(value).digest('base64url').slice(0, 22);
 }
 
-export function csrfOptions(req: Request) {
-  const expires = req.session.cookie.expires;
-  return { overwrite: true, cookieOptions: expires ? { expires } : {} };
-}
-
 export function loginCookieName(name: string, state: string): string {
   return scopedCookieName('opal-login-' + name, state);
 }
@@ -101,7 +96,7 @@ export function resumeStrictEntry(req: Request, res: Response, store: RenewalSes
   if (sessionPolicy(req) !== 'strict' || store.hasLoadedSession(req.session)) return false;
   const site = req.get('Sec-Fetch-Site');
   if (site ? site !== 'cross-site' : !req.secure || Object.hasOwn(req.query, 'continue')) return false;
-  // An earlier middleware may have saved an anonymous SID. Do not overwrite the omitted Strict cookie.
+  // Do not overwrite the omitted Strict cookie with an anonymous SID.
   Reflect.deleteProperty(req, 'session');
   res
     .set('Cache-Control', 'no-store')
