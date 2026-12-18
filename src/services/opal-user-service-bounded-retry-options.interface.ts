@@ -7,4 +7,6 @@ export interface BoundedRetryOptions {
   maxAttempts: number;
   delayMs: RetryDelay;
   shouldRetry: (error: unknown, attempt: number) => boolean;
+  /** Recheck the caller and credential after the retry delay. */
+  canRetry?: () => boolean;
 }

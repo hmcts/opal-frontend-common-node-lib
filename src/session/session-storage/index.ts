@@ -1,21 +1,22 @@
 import { Logger } from '@hmcts/nodejs-logging';
 import SessionStorageConfiguration from '@hmcts/opal-frontend-common-node/interfaces/session-storage-config';
-import { RedisStore } from 'connect-redis';
 import cookieParser from 'cookie-parser';
-import { Application } from 'express';
+import type { Application, Request } from 'express';
 import session from 'express-session';
 import { createClient } from 'redis';
 import FileStoreFactory from 'session-file-store';
 import { REDIS_CLIENT_APP_LOCAL_KEY } from '../../constants/redis-client-app-local-key.js';
+import { isWrite, sessionFailure } from '../../sso/protected-request.js';
+import { sessionSettings } from '../../sso/renewable-session.js';
+import { RenewalSessionStore } from './renewal-session-store.js';
 
 const FileStore = FileStoreFactory(session);
 const logger = Logger.getLogger('session-storage');
 
 export default class SessionStorage {
-  private getStore(app: Application, enabled: boolean, connectionString: string) {
-    if (enabled) {
+  private createRedisClient(connectionString: string) {
+    try {
       const redisUrl = new URL(connectionString);
-      logger.info('Using Redis session store', `${redisUrl.protocol}//${redisUrl.host}`);
       const client = createClient({
         url: connectionString,
         socket: {
@@ -29,9 +30,19 @@ export default class SessionStorage {
           },
         },
       });
+      logger.info('Using Redis session store', `${redisUrl.protocol}//${redisUrl.host}`);
+      return client;
+    } catch {
+      // Neither the URL parser nor the client error should expose a connection string.
+      throw new Error('Invalid Redis session configuration');
+    }
+  }
 
-      client.on('error', (err) => {
-        logger.error('Redis Client Error', err);
+  private getStore(app: Application, config: SessionStorageConfiguration) {
+    if (config.redisEnabled) {
+      const client = this.createRedisClient(config.redisConnectionString);
+      client.on('error', () => {
+        logger.error('Redis Client Error');
       });
 
       client.connect().catch(() => {
@@ -39,7 +50,9 @@ export default class SessionStorage {
       });
 
       app.locals[REDIS_CLIENT_APP_LOCAL_KEY] = client;
-      return new RedisStore({ client });
+      const store = new RenewalSessionStore(client, config.prefix || 'connect.sid');
+      app.locals['renewalSessionStore'] = store;
+      return store;
     }
 
     return new FileStore({ path: '/tmp' });
@@ -48,22 +61,35 @@ export default class SessionStorage {
     app.use(cookieParser(sessionStorage.secret));
     app.set('trust proxy', 1);
 
-    app.use(
-      session({
+    const store = this.getStore(app, sessionStorage);
+    // Routes select real SSO after this middleware is registered. Keep rolling cookies for stub sessions.
+    let loadSession: ReturnType<typeof session>;
+    app.use((req: Request, res, next) => {
+      const sso = sessionSettings(app);
+      loadSession ??= session({
         name: sessionStorage.prefix,
         resave: false,
         saveUninitialized: false,
         secret: sessionStorage.secret,
         cookie: {
           httpOnly: true,
-          maxAge: sessionStorage.maxAge,
+          ...(!sso && sessionStorage.maxAge != null && { maxAge: sessionStorage.maxAge }),
           sameSite: sessionStorage.sameSite,
           secure: sessionStorage.secure,
           domain: sessionStorage.domain,
         },
-        rolling: true,
-        store: this.getStore(app, sessionStorage.redisEnabled, sessionStorage.redisConnectionString),
-      }),
-    );
+        rolling: !sso,
+        store,
+      });
+      loadSession(req, res, (error) => {
+        if (!sso || res.headersSent) return next(error);
+        if (error || !req.session) return sessionFailure(req, res, 'unavailable');
+
+        // Report a missing login before a stale CSRF cookie can mask it as a forbidden write.
+        const callback = req.method === 'POST' && req.path === sso.loginCallback;
+        if (!req.session.renewal && isWrite(req) && !callback) return sessionFailure(req, res, 'sign-in');
+        next();
+      });
+    });
   }
 }

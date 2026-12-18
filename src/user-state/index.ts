@@ -4,7 +4,8 @@ import type OpalUserServiceConfiguration from '../interfaces/opal-user-service-c
 import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { getUserStateFromUserService } from '../services/opal-user-service.js';
 import RedisService from '../services/redis-service.js';
-import { Jwt } from '../utils/index.js';
+import { sessionSettings } from '../sso/renewable-session.js';
+import { canDispatch, dispatchBlockReason, requestCredential, sessionFailure } from '../sso/protected-request.js';
 import {
   getCachedUserStateForAccessToken,
   USER_STATE_CACHE_FAILURE_MESSAGE,
@@ -26,10 +27,6 @@ export interface UserStateHandlerOptions {
   res: Response;
   userStateConfiguration: UserStateConfiguration;
   redisService?: RedisService;
-}
-
-function getAccessToken(req: Request): string | null {
-  return req.session.securityToken?.access_token ?? null;
 }
 
 function sendDownstreamResponse(res: Response, status: number, data: unknown): void {
@@ -81,13 +78,9 @@ export async function getUserState({
 
   res.header(CACHE_CONTROL_HEADER, USER_STATE_CACHE_CONTROL_VALUE);
 
-  const accessToken = getAccessToken(req);
-
-  if (!accessToken || Jwt.isJwtExpired(accessToken)) {
-    logger.warn('Unable to retrieve user state: missing or expired access token');
-    res.sendStatus(401);
-    return;
-  }
+  const credential = await requestCredential(req, res);
+  if (!credential || !canDispatch(req, res, credential)) return;
+  const { bearer: accessToken } = credential;
 
   const cachedUserState = await getCachedUserStateForAccessToken({
     accessToken,
@@ -110,7 +103,8 @@ export async function getUserState({
       return;
 
     case 'cache-error':
-      logger.error('Unable to retrieve user state from cache', cachedUserState.error);
+      logger.error('Unable to retrieve user state from cache');
+      if (sessionSettings(app)) return sessionFailure(req, res, 'unavailable');
       sendCacheFailureResponse(res);
       return;
 
@@ -119,7 +113,14 @@ export async function getUserState({
       break;
   }
 
-  const userStateResponse = await getUserStateFromUserService(opalUserServiceUrl, accessToken, opalUserServiceConfig);
+  if (!canDispatch(req, res, credential)) return;
+  // After the first attempt a failed lookup must never produce a pre-dispatch session marker.
+  const userStateResponse = await getUserStateFromUserService(
+    opalUserServiceUrl,
+    accessToken,
+    opalUserServiceConfig,
+    () => !dispatchBlockReason(req, res, credential),
+  );
 
   if (isSuccessfulResponse(userStateResponse.status)) {
     logger.info('opal-user-service returned successful response for user state, reading repopulated cache', {
@@ -146,7 +147,7 @@ export async function getUserState({
         return;
 
       case 'cache-error':
-        logger.error('Unable to retrieve repopulated user state from cache', repopulatedUserState.error);
+        logger.error('Unable to retrieve repopulated user state from cache');
         sendCacheFailureResponse(res);
         return;
 

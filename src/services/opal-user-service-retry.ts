@@ -40,6 +40,7 @@ export async function withBoundedRetry<T>(operation: () => Promise<T>, options: 
       if (delay > 0) {
         await wait(delay);
       }
+      if (options.canRetry && !options.canRetry()) throw error;
     }
   }
 

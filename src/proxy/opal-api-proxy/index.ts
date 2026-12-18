@@ -1,4 +1,12 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
+import {
+  canDispatch,
+  isWrite,
+  proxyCredential,
+  requireCredential,
+  SESSION_HEADER,
+} from '../../sso/protected-request.js';
+import { sessionSettings } from '../../sso/renewable-session.js';
 import { createProxyMiddleware, responseInterceptor } from 'http-proxy-middleware';
 import { Logger } from '@hmcts/nodejs-logging';
 import { Socket } from 'node:net';
@@ -349,9 +357,33 @@ const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilli
 
   router.use(rawJson());
   router.use(verifyContentDigest);
+  router.use((req, res, next) => {
+    // A browser can send just the headers and pause. Leave the first chunk in the stream.
+    if (
+      sessionSettings(req.app) &&
+      isWrite(req) &&
+      req.is('multipart/form-data') &&
+      !req.complete &&
+      !req.readableLength
+    ) {
+      req.once('readable', () => {
+        if (!req.readableAborted && !res.destroyed) next();
+      });
+      return;
+    }
+    next();
+  });
+  router.use(requireCredential);
+  router.use((req, _res, next) => {
+    delete req.headers[SESSION_HEADER];
+    delete req.headers.authorization;
+    // Node has handled 100-continue. Forwarding Expect would suppress httpxy's proxyReq hook.
+    delete req.headers.expect;
+    next();
+  });
 
-  const handleProxyResponse = responseInterceptor(async (responseBuffer, proxyRes, req, res) =>
-    normaliseGatewayResponse(responseBuffer, proxyRes, req, res, opalApiTarget),
+  const handleProxyResponse = responseInterceptor((responseBuffer, proxyRes, req, res) =>
+    Promise.resolve(normaliseGatewayResponse(responseBuffer, proxyRes, req, res, opalApiTarget)),
   );
 
   const proxy = createProxyMiddleware({
@@ -360,13 +392,17 @@ const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilli
     proxyTimeout: timeoutInMilliseconds,
     selfHandleResponse: true,
     on: {
-      proxyReq: (proxyReq, req) => {
+      proxyReq: (proxyReq, req, res) => {
         const proxyRequest = req as ProxyRequest;
         proxyStartTimes.set(proxyRequest, Date.now());
 
-        if (proxyRequest.session?.securityToken?.access_token) {
-          proxyReq.setHeader('Authorization', `Bearer ${proxyRequest.session.securityToken.access_token}`);
+        const credential = proxyCredential(req);
+        if (credential && !canDispatch(req as Request, res as Response, credential)) {
+          proxyReq.destroy();
+          return;
         }
+        const bearer = credential?.bearer ?? proxyRequest.session?.securityToken?.access_token;
+        if (bearer) proxyReq.setHeader('Authorization', `Bearer ${bearer}`);
 
         const forwardedForHeader = req.headers?.['x-forwarded-for'];
         const forwardedFor = Array.isArray(forwardedForHeader) ? forwardedForHeader.join(',') : forwardedForHeader;
@@ -380,12 +416,15 @@ const opalApiProxy = (opalApiTarget: string, logEnabled: boolean, timeoutInMilli
         const body = proxyRequest.body;
         const buffer = Buffer.isBuffer(body) ? body : null;
         if (buffer && buffer.length > 0) {
+          proxyReq.removeHeader('Transfer-Encoding');
+          proxyReq.removeHeader('Trailer');
           proxyReq.setHeader('Content-Length', buffer.length.toString());
           proxyReq.write(buffer);
           proxyReq.end();
         }
       },
       proxyRes: (proxyRes, req, res) => {
+        delete proxyRes.headers[SESSION_HEADER];
         if (sendNormalisedGatewayResponse(proxyRes, req, res, opalApiTarget)) {
           return;
         }

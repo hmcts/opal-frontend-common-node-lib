@@ -15,6 +15,7 @@ import ssoLogoutCallback from '../sso/sso-logout-callback.js';
 import OpalUserServiceConfig from '../interfaces/opal-user-service-config.js';
 import type UserStateConfiguration from '../interfaces/user-state-config.js';
 import { getUserState } from '../user-state/index.js';
+import { configureRenewal } from '../sso/renewable-session.js';
 
 export interface EnableRoutesOptions {
   app: Application;
@@ -49,6 +50,8 @@ export class Routes {
       throw new Error('Missing essential SSO configuration fields: clientId, clientSecret, or tenantId');
     }
 
+    configureRenewal(app, routesConfiguration, ssoConfiguration.loginCallback);
+
     // SSO CONFIGURATION
     const confidentialClient = createMsalInstance(
       routesConfiguration.clientId,
@@ -67,29 +70,31 @@ export class Routes {
       ssoLoginCallback({
         req,
         res,
-        msalInstance: confidentialClient,
-        ssoLoginCallback: ssoConfiguration.loginCallback,
         frontendHostname: routesConfiguration.frontendHostname,
         internalServerErrorPath: routesConfiguration.internalServerErrorPath,
-        clientId: routesConfiguration.clientId,
         opalUserServiceConfig,
         opalUserServiceUrl,
         userStateConfiguration,
       }),
     );
 
+    // HEAD must not revoke a renewable session.
+    app.head(ssoConfiguration.logout, (_req, res) => res.sendStatus(204));
+
     // LOGOUT
     app.get(ssoConfiguration.logout, (req: Request, res: Response) =>
       ssoLogout(
+        req,
         res,
         `${routesConfiguration.microsoftUrl}${routesConfiguration.tenantId}`,
         `${routesConfiguration.frontendHostname}${ssoConfiguration.logoutCallback}`,
+        userStateConfiguration,
       ),
     );
 
     // LOGOUT CALLBACK
-    app.get(ssoConfiguration.logoutCallback, (req: Request, res: Response, next: NextFunction) =>
-      ssoLogoutCallback(req, res, next, routesConfiguration.prefix, { userStateConfiguration }),
+    app.get(ssoConfiguration.logoutCallback, (_req: Request, res: Response) =>
+      ssoLogoutCallback(res, routesConfiguration.frontendHostname),
     );
 
     // AUTHENTICATED

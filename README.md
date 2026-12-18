@@ -29,6 +29,15 @@ Ensure you have the following installed:
 
 The Application Insights integration test uses the `openssl` command to generate a temporary certificate for local telemetry ingestion.
 
+The SSO tests write and delete sessions in Redis. Use a dedicated local instance and set `OPAL_TEST_REDIS_PORT` to its port.
+
+```sh
+redis_id=$(docker run --rm -d -p 127.0.0.1::6379 redis:8-alpine)
+export OPAL_TEST_REDIS_PORT=$(docker port "$redis_id" 6379/tcp | cut -d: -f2)
+corepack yarn test
+docker stop "$redis_id"
+```
+
 ### Install Dependencies
 
 ```bash
@@ -192,6 +201,14 @@ const appInsights = new AppInsights(sdk);
 
 To reuse a previously started SDK, await `sdk.defaultClient.shutdown()` and call `sdk.dispose()` before passing the module to `AppInsights`.
 
+## Silent token renewal
+
+With `ssoEnabled`, configure Redis session storage and the same public `frontendHostname` on each instance. The library stores the serialised MSAL cache in the existing Express session. Restrict access to Redis and its backups because the cache contains credentials. Users whose sessions contain only an access token must sign in again after deployment.
+
+Node renews tokens when needed during authentication checks, user-state lookups and protected API requests. Renewable sessions return `null` for both `expiry` and `warningThresholdInMilliseconds`. SSO uses a browser-session cookie. Stub sessions still honour `SessionStorageConfiguration.maxAge`.
+
+See the [SSO handlers](src/sso/README.md) and [proxy response contract](src/proxy/opal-api-proxy/README.md) for how renewal works and how to handle `X-Opal-Session` responses.
+
 ## Strict option for Content Security Policy
 
 `new Helmet(developmentMode).enableFor(app, enabled, strict)` accepts an optional `strict` boolean that defaults to
@@ -220,7 +237,7 @@ The following commands are available in the `package.json`:
   Runs ESLint across the `src/` directory and checks formatting using Prettier.
 
 - `yarn test`
-  Builds the library and runs the proxy regression tests against the compiled `dist/` output.
+  Builds the library and runs the monitoring, Helmet, proxy and SSO suites against the compiled `dist/` output.
 
 - `yarn prettier`  
   Checks if files are formatted correctly.
