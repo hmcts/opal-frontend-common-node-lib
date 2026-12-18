@@ -121,7 +121,7 @@ export class RenewalSessionStore extends RedisStore {
     const origin = this.origin;
     if (!origin) throw new Error('Missing SSO origin');
     await this.credentials.update(this.prefix + id, ({ renewal }) => {
-      if (!renewal || renewal.origin !== origin) return;
+      if (renewal?.origin !== origin) return;
       // Express discards unreadable logins. Never delete a repaired or replacement login in their place.
       if (loginContext === undefined) return validLogin(renewal) ? undefined : 'delete';
       return renewal.loginContext === loginContext ? 'delete' : undefined;
