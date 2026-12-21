@@ -120,7 +120,9 @@ export class RenewalSessionStore extends RedisStore {
   async revoke(id: string, loginContext?: string): Promise<void> {
     const origin = this.origin;
     if (!origin) throw new Error('Missing SSO origin');
-    await this.credentials.update(this.prefix + id, ({ renewal }) => {
+    await this.credentials.update(this.prefix + id, ({ renewal, securityToken }) => {
+      // Older pods can still authenticate an access-only session until logout removes it from Redis.
+      if (!renewal && loginContext === undefined && securityToken?.access_token) return 'delete';
       if (renewal?.origin !== origin) return;
       // Express discards unreadable logins. Never delete a repaired or replacement login in their place.
       if (loginContext === undefined) return validLogin(renewal) ? undefined : 'delete';

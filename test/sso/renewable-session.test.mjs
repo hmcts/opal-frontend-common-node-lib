@@ -38,6 +38,17 @@ test('a rejected user check cannot publish a renewable session', async (t) => {
   assert.ok(!cookiesFrom(response).includes('sid='));
 });
 
+test('logout removes the access-only session that an older pod would still accept', async (t) => {
+  const { request, redis, key, read, credentials } = await server(t);
+  const { cookie } = await read();
+  const session = { cookie, securityToken: { access_token: credentials.accessToken } };
+  await redis.set(key, JSON.stringify(session), { expiration: { type: 'KEEPTTL' } });
+
+  const logout = await request('/end');
+  assert.equal(logout.status, 302);
+  assert.equal(await redis.exists(key), 0);
+});
+
 test('logout clears an unreadable MSAL session only with its signed session cookie', async (t) => {
   const { request, id, redis, key, read, provider } = await server(t);
   const session = await read();
