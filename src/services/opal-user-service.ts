@@ -220,6 +220,7 @@ export async function getUserStateFromUserService(
   opalUserServiceTarget: string,
   accessToken: string,
   config: OpalUserServiceConfiguration,
+  canRetry?: () => boolean,
 ): Promise<UserStateLookupResult> {
   try {
     const response = await withBoundedRetry<AxiosResponse<unknown>>(
@@ -237,6 +238,7 @@ export async function getUserStateFromUserService(
         maxAttempts: config.retryAttempts,
         delayMs: config.retryDelayInMilliseconds,
         shouldRetry: (error) => isRetryableAxiosError(error),
+        canRetry,
       },
     );
 

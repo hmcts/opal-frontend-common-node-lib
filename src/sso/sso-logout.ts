@@ -1,31 +1,43 @@
-import { Response } from 'express';
+import type { Request, Response } from 'express';
 import { Logger } from '@hmcts/nodejs-logging';
+import type UserStateConfiguration from '../interfaces/user-state-config.js';
+import RedisService from '../services/redis-service.js';
+import { bounded, storeDeadline } from './cache/redis-credential-store.js';
+import { sessionFailure } from './protected-request.js';
+import { sessionSettings } from './renewable-session.js';
 
-/**
- * Logs out the user from Microsoft SSO by redirecting to the Azure logout endpoint.
- *
- * Constructs the Azure logout URL using the provided Microsoft URL with tenant ID and
- * the post-logout redirect URI, then redirects the response to this URL.
- * If an error occurs during the process, logs the error and sends a 500 response.
- *
- * @param res - The HTTP response object used to perform the redirect.
- * @param microsoftUrlWithTenantId - The base Microsoft URL including the tenant ID.
- * @param ssoLogoutCallback - The URI to redirect to after logout is complete.
- * @returns A promise that resolves when the logout process is complete.
- */
+// Permission cache cleanup is best effort. It cannot keep the locally revoked login alive.
+async function clearPermissions(req: Request, token: string, userState: UserStateConfiguration): Promise<void> {
+  try {
+    const redis = new RedisService();
+    const key = redis.getCacheKey(token, userState.tokenClaim, userState.cacheKeyPrefix);
+    if (key) await bounded(redis.deleteCachedJsonObject(req.app, key), storeDeadline());
+  } catch {
+    Logger.getLogger('sso-logout').warn('Unable to clear user state cache during logout');
+  }
+}
+
 export default async function ssoLogout(
+  req: Request,
   res: Response,
   microsoftUrlWithTenantId: string,
   ssoLogoutCallback: string,
+  userState: UserStateConfiguration,
 ): Promise<void> {
-  const logger = Logger.getLogger('sso-logout');
-
-  try {
-    const azureLogoutUrl = `${microsoftUrlWithTenantId}/oauth2/v2.0/logout?post_logout_redirect_uri=${ssoLogoutCallback}`;
-
-    res.redirect(azureLogoutUrl);
-  } catch (error) {
-    logger.error('Error on SSO Logout:', error);
-    res.status(500).send('Logout failed');
+  const store = sessionSettings(req.app)?.store;
+  if (!store) return sessionFailure(req, res, 'unavailable');
+  const login = req.session.renewal;
+  // Express generates a new ID if it cannot load the MSAL cache. Only trust the original signed cookie.
+  const id: unknown = login ? req.sessionID : req.signedCookies?.[store.cookieName];
+  if (typeof id === 'string' && id) {
+    try {
+      await store.revoke(id, login?.loginContext);
+    } catch {
+      return sessionFailure(req, res, 'unavailable');
+    }
   }
+  if (login) await clearPermissions(req, login.credentials.accessToken, userState);
+  const url = new URL(microsoftUrlWithTenantId + '/oauth2/v2.0/logout');
+  url.searchParams.set('post_logout_redirect_uri', ssoLogoutCallback);
+  res.redirect(url.href);
 }

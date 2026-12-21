@@ -5,6 +5,20 @@ It applies a timeout to the upstream connection, but it never retries a request.
 Only the consuming opal-frontend can decide whether replaying its original request is
 safe.
 
+## Silent renewal before dispatch
+
+With SSO enabled, the proxy checks the access token before forwarding the request.
+If renewal succeeds, the proxy forwards the original request once. If the session
+check fails, Node returns the following response without contacting the API.
+
+| Status | `X-Opal-Session` | Meaning                                        |
+| ------ | ---------------- | ---------------------------------------------- |
+| 401    | `sign-in`        | The session is missing or requires sign-in.    |
+| 503    | `unavailable`    | Redis or the identity provider is unavailable. |
+
+The proxy strips `X-Opal-Session` from downstream responses. An API error never
+triggers token renewal or an automatic replay.
+
 ## Distributed tracing
 
 When the consuming Node server enables `AppInsights`, the SDK continues an

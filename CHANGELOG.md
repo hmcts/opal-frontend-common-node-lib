@@ -11,6 +11,11 @@ The format is based on Keep a Changelog and this project follows semantic versio
   script into an SSR document. Existing consumers are unaffected unless they call the helper.
 
 ### Changed
+- **SSO migration.** SSO now requires Redis. Users whose sessions contain only an access token must sign in
+  again after deployment. Stub login is unchanged.
+- Store the MSAL cache in the existing Express session and silently renew access tokens before protected requests.
+  Renewable sessions return null expiry and warning values. The `X-Opal-Session` response header distinguishes
+  required sign-in (401) from temporary unavailability (503).
 - Upgrade server monitoring to Application Insights 3.x and require Node.js 24.22.1+ (24.x) or 26.12.1+ (26.x).
 - Preserve proxy and SSO operation IDs with Application Insights 3.x. Extended performance metrics are unavailable in the new SDK.
 - Omit incoming query strings from HTTP spans and preserve array-form headers on outgoing requests.

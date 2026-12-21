@@ -13,6 +13,16 @@ jobs:
     name: Build, Test, and Analyse
     if: github.event_name != 'release'
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -36,11 +46,10 @@ jobs:
       - name: Audit vulnerabilities (known issues check)
         run: yarn audit:check
 
-      - name: Build library
-        run: yarn build
-
-      - name: Run tests
-        run: LOG_LEVEL=OFF node --test test/app-insights/*.test.mjs test/dynatrace/*.test.mjs test/proxy/*.test.mjs
+      - name: Build and run tests
+        env:
+          OPAL_TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: yarn test
 
       - name: Validate export targets exist
         run: yarn check:exports

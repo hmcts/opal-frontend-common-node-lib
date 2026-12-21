@@ -147,6 +147,41 @@ test('proxy forwards an incoming W3C traceparent header when Application Insight
   assert.equal(upstreamTraceparent, traceparent);
 });
 
+test('proxy strips the session marker both ways and ignores client authorization without a session token', async () => {
+  const reservedHeaders = () => ({
+    'X-Opal-Session': crypto.randomUUID(),
+  });
+  const dispatches = [];
+  const body = JSON.stringify({ status: 401, title: 'Access denied' });
+  const upstream = await listen((req, res) => {
+    dispatches.push({
+      authorization: 'authorization' in req.headers,
+      session: 'x-opal-session' in req.headers,
+    });
+    res.writeHead(401, { 'Content-Type': 'application/problem+json', ...reservedHeaders() });
+    res.end(body);
+  });
+  const proxy = await createProxyServer(upstream.url);
+
+  const response = await request(`${proxy.url}/opal-fines-service/minor-creditors`, {
+    Authorization: `Bearer ${crypto.randomUUID()}`,
+    ...reservedHeaders(),
+  });
+
+  assert.equal(response.statusCode, 401);
+  assert.ok(response.body === body);
+  assert.deepEqual(
+    {
+      dispatches,
+      returnedSession: 'x-opal-session' in response.headers,
+    },
+    {
+      dispatches: [{ authorization: false, session: false }],
+      returnedSession: false,
+    },
+  );
+});
+
 test('proxy timeout uses operation id from request-id when traceparent is unavailable', async () => {
   const upstream = await listen(() => undefined);
   const proxy = await createProxyServer(upstream.url, 30);
