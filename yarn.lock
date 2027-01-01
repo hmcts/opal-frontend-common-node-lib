@@ -314,28 +314,28 @@ __metadata:
   linkType: hard
 
 "@azure/msal-browser@npm:^5.0.0, @azure/msal-browser@npm:^5.5.0":
-  version: 5.31.2
-  resolution: "@azure/msal-browser@npm:5.31.2"
+  version: 5.32.0
+  resolution: "@azure/msal-browser@npm:5.32.0"
   dependencies:
-    "@azure/msal-common": "npm:16.18.0"
-  checksum: 10c0/889cb517943cea2b07203d1b2b7ee2731d449bee037680c9eb7ce24b9938304727837359b637bbc318015ec314fe70c2b9a8ca400549c58d31d7d91b2611330f
+    "@azure/msal-common": "npm:16.18.1"
+  checksum: 10c0/f3286b8236e47d0faf3ef9999775d05830f984931a01a2a693732c46361506db0124778998eaf932658c0302b900e3769ea3cf2454e1ab03b1cdfb22d51c1e5b
   languageName: node
   linkType: hard
 
-"@azure/msal-common@npm:16.18.0":
-  version: 16.18.0
-  resolution: "@azure/msal-common@npm:16.18.0"
-  checksum: 10c0/fecd7e332b5c1368b799d788901682befd0304a301bf0cb73e8f087b2385057aef07751e8406de1728c94b5892af877326d77a51f49b67bb21f1550a100202b3
+"@azure/msal-common@npm:16.18.1":
+  version: 16.18.1
+  resolution: "@azure/msal-common@npm:16.18.1"
+  checksum: 10c0/039a82c35d0e832df1fa0a6c76fd5311a495d91ddb1219633af6fcd86284d1a576a5587af6bd8b709e2ab6281f0d5f75316e3b1ce324894402176a9e466fa60a
   languageName: node
   linkType: hard
 
 "@azure/msal-node@npm:^7.1.0":
-  version: 7.2.4
-  resolution: "@azure/msal-node@npm:7.2.4"
+  version: 7.2.5
+  resolution: "@azure/msal-node@npm:7.2.5"
   dependencies:
-    "@azure/msal-common": "npm:16.18.0"
-    jsonwebtoken: "npm:^9.0.0"
-  checksum: 10c0/3fab097b54a919eec804d895bd7454fb9d5edbbe9d5c762d71bcac7f39714ab987207d0a7e5d414516233c9b1d75ade3c54501f88f8094272c00b1a39c486df7
+    "@azure/msal-common": "npm:16.18.1"
+    jsonwebtoken: "npm:^9.0.3"
+  checksum: 10c0/37a0f015c52602d5095508eefb79bd50511aa0c1af31f97d125e04409d714570496cc5d235c15582e70ee6eaf22bd684f42ec9b782f610730ffb5cd0cd47254d
   languageName: node
   linkType: hard
 
@@ -3317,7 +3317,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"jsonwebtoken@npm:^9.0.0":
+"jsonwebtoken@npm:^9.0.3":
   version: 9.0.3
   resolution: "jsonwebtoken@npm:9.0.3"
   dependencies:
